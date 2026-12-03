@@ -60,6 +60,31 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertFalse(edges[5]["detail"]["seam_constraint"]["applied"])
         self.assertIn("independent_network_cycle_consensus", edges[5]["detail"]["applied_sources"])
 
+    def test_conflicting_seam_is_not_overridden_without_an_alternate_path(self):
+        edges = [
+            {"i": 0, "j": 1, "delta": np.array([10.0, 100.0]),
+             "axis_weights": [5.0, 150.0], "weight": 150.0,
+             "detail": {
+                 "sheet_a": 7, "sheet_b": 8,
+                 "visual_page_b_minus_page_a": [10.0, 120.0],
+                 "inliers": 40, "rms_residual_px": 0.5,
+                 "page_b_minus_page_a": [10.0, 100.0],
+                 "axis_weights": [5.0, 150.0],
+                 "applied_sources": ["seam_guide_normal_axis"],
+                 "seam_constraint": {"axis_index": 1, "axis": "y", "delta_px": 100.0,
+                                     "applied": True, "applied_as_primary_normal_measurement": True},
+             }},
+            # This edge has X evidence only and cannot provide an alternate Y path.
+            {"i": 1, "j": 2, "delta": np.array([500.0, 0.0]),
+             "axis_weights": [100.0, 0.0], "weight": 100.0, "detail": {}},
+        ]
+        overrides = _apply_cycle_consistent_seam_overrides(
+            3, edges, panel_extent_px=(1312.0, 1143.0)
+        )
+        self.assertEqual(overrides, [])
+        self.assertEqual(edges[0]["axis_weights"][1], 150.0)
+        self.assertTrue(edges[0]["detail"]["seam_constraint"]["applied"])
+
     def test_isolated_sheet_uses_equal_mean_of_two_neighbour_estimates(self):
         edges = [
             # Stable sheet 2 -> sheet 4 fixes the main network.
