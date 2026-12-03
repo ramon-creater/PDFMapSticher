@@ -10,10 +10,16 @@ from stitcher_core import (
     _find_panel_crop_origin_outliers,
     _mini_map_panel_origin_delta,
     _regular_grid_alignment_constraints,
+    _should_apply_regular_grid_alignment,
 )
 
 
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
+    def test_dark_hatched_mode_does_not_apply_exact_grid_alignment(self):
+        self.assertFalse(_should_apply_regular_grid_alignment(True, seam_first_mode=True))
+        self.assertTrue(_should_apply_regular_grid_alignment(True, seam_first_mode=False))
+        self.assertFalse(_should_apply_regular_grid_alignment(False, seam_first_mode=False))
+
     def setUp(self):
         # The first page has a title block above its map viewport. The next
         # two pages have the same map viewport near the top of the page.
