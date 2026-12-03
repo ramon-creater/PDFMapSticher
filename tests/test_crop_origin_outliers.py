@@ -1,0 +1,126 @@
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from stitcher_core import (
+    SheetBox,
+    _find_panel_crop_origin_outliers,
+    _mini_map_panel_origin_delta,
+    _regular_grid_alignment_constraints,
+)
+
+
+class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
+    def setUp(self):
+        # The first page has a title block above its map viewport. The next
+        # two pages have the same map viewport near the top of the page.
+        self.cells = [
+            SheetBox(0, 0, 80, 67, "1"),
+            SheetBox(80, 0, 80, 67, "2"),
+            SheetBox(160, 0, 80, 67, "3"),
+        ]
+        self.origins = [(0, 577), (0, 226), (0, 227)]
+        self.panel_extent = (1330.0, 1143.0)
+
+    def test_three_sheet_row_detects_single_crop_origin_outlier(self):
+        result = _find_panel_crop_origin_outliers(
+            self.cells, self.origins, panel_extent_px=self.panel_extent
+        )
+        self.assertIn(0, result["row_y"])
+        self.assertEqual(result["row_y"][0]["members"], [1, 2, 3])
+        self.assertAlmostEqual(result["row_y"][0]["median_px"], 227.0)
+
+    def test_right_neighbour_prior_does_not_inherit_title_page_y_offset(self):
+        result, diagnostic = _mini_map_panel_origin_delta(
+            0, 1, "right", self.origins, self.cells,
+            _find_panel_crop_origin_outliers(
+                self.cells, self.origins, panel_extent_px=self.panel_extent
+            ),
+        )
+        self.assertEqual(result, (0.0, 0.0))
+        self.assertEqual(diagnostic["source_delta_px"], [0.0, -351.0])
+        self.assertEqual(diagnostic["applied_delta_px"], [0.0, 0.0])
+        self.assertEqual(
+            diagnostic["ignored_axes"][0]["reason"],
+            "single_panel_crop_origin_outlier_in_three_or_more_sheet_row",
+        )
+
+    def test_row_alignment_constraint_suppresses_outlier_instead_of_skipping_pair(self):
+        edges = [
+            {
+                "i": 0, "j": 1, "delta": [1251.0, -351.0],
+                "axis_weights": [195.0, 18.0],
+                "detail": {
+                    "page_b_minus_page_a": [1251.0, -351.0],
+                    "axis_weights": [195.0, 18.0],
+                    "weight": 195.0,
+                    "applied_sources": ["seam_guide_normal_axis"],
+                    "status": "seam_regular_grid_aligned",
+                    "visual_page_b_minus_page_a": None,
+                },
+            },
+            {
+                "i": 1, "j": 2, "delta": [1234.0, 1.0],
+                "axis_weights": [196.0, 8.0],
+                "detail": {
+                    "page_b_minus_page_a": [1234.0, 1.0],
+                    "axis_weights": [196.0, 8.0],
+                    "weight": 196.0,
+                    "applied_sources": ["shared_pixel_registration"],
+                    "status": "matched",
+                    "visual_page_b_minus_page_a": [1234.0, 1.0],
+                },
+            },
+        ]
+        constraints = _regular_grid_alignment_constraints(
+            edges, self.cells, self.origins, panel_extent_px=self.panel_extent
+        )
+        first_pair = next(
+            item for item in constraints
+            if (item["sheet_a"], item["sheet_b"]) == (1, 2)
+        )
+        self.assertEqual(first_pair["axis"], "y")
+        self.assertEqual(first_pair["delta_px"], 0.0)
+        self.assertTrue(first_pair["crop_origin_delta_suppressed"])
+        # The visual measurement of the other pair remains higher priority.
+        self.assertFalse(any(
+            (item["sheet_a"], item["sheet_b"]) == (2, 3)
+            for item in constraints
+        ))
+
+    def test_two_sheet_group_is_not_guessed_as_an_outlier(self):
+        result = _find_panel_crop_origin_outliers(
+            self.cells[:2], self.origins[:2], panel_extent_px=self.panel_extent
+        )
+        self.assertEqual(result, {"row_y": {}, "column_x": {}})
+
+    def test_multiple_shifted_pages_are_not_silently_classified(self):
+        ambiguous = [(0, 577), (0, 226), (0, 250)]
+        result = _find_panel_crop_origin_outliers(
+            self.cells, ambiguous, panel_extent_px=self.panel_extent
+        )
+        self.assertEqual(result["row_y"], {})
+
+    def test_column_outlier_is_suppressed_only_for_vertical_neighbours(self):
+        cells = [
+            SheetBox(0, 0, 80, 67, "1"),
+            SheetBox(0, 67, 80, 67, "2"),
+            SheetBox(0, 134, 80, 67, "3"),
+        ]
+        origins = [(577, 0), (226, 0), (227, 0)]
+        outliers = _find_panel_crop_origin_outliers(
+            cells, origins, panel_extent_px=self.panel_extent
+        )
+        self.assertIn(0, outliers["column_x"])
+        result, diagnostic = _mini_map_panel_origin_delta(
+            0, 1, "down", origins, cells, outliers
+        )
+        self.assertEqual(result, (0.0, 0.0))
+        self.assertEqual(diagnostic["ignored_axes"][0]["axis"], "x")
+
+
+if __name__ == "__main__":
+    unittest.main()
