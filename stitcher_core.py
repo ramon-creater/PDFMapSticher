@@ -3247,13 +3247,11 @@ def _regular_grid_alignment_constraints(
 
     For cells whose top (row) or left (column) coordinates fall in the same
     tight cluster, constrain only the corresponding tangential translation.
-    The crop-origin difference is retained because the stitched panels may start
-    at different positions on their source PDF pages.  However, a single page
-    whose detected crop origin is a clear outlier within an otherwise stable row
-    or column must not drag that sheet: the crop detector may have followed a
-    local seam/frame line instead of the common viewport.  In that case the
-    affected row/column constraints are skipped, leaving physical seam and
-    perpendicular-tick evidence to determine the position.
+    Normally the crop-origin difference is retained because the panels may start
+    at different positions on their source pages. If exactly one crop origin is
+    an outlier within a group of at least three, its crop-origin delta is
+    suppressed: the row/column alignment is applied in local crop coordinates.
+    Groups with multiple shifted origins remain ambiguous and are not corrected.
 
     The normal axis of a confirmed seam is never replaced by this helper.
     """
