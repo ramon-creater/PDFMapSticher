@@ -6209,6 +6209,79 @@ def _solve_global_positions_isolating_pages(
     return [point for point in result if point is not None], diagnostic
 
 
+def _anchor_crop_origin_outlier_to_grid_edge(
+    positions: Sequence[Tuple[int, int]],
+    component_global_indices: Sequence[int],
+    chosen_cells: Sequence[SheetBox],
+    isolated_global_index: int,
+    outlier_info: dict,
+) -> Tuple[List[Tuple[int, int]], Optional[dict]]:
+    """Align an isolated crop-origin outlier to the nearest sheet's outer edge.
+
+    For a row outlier, equal local top edges are the intended registration
+    reference (same Y as the nearest sheet in that mini-map row). For a column
+    outlier, equal local left edges are used (same X as the nearest sheet in
+    that column). The other coordinate remains independently seam-estimated.
+    """
+    global_to_local = {int(global_idx): local_idx
+                       for local_idx, global_idx in enumerate(component_global_indices)}
+    local_isolated = global_to_local.get(int(isolated_global_index))
+    if local_isolated is None:
+        return list(positions), None
+
+    row_outlier = outlier_info.get("row_y")
+    column_outlier = outlier_info.get("column_x")
+    if row_outlier is not None:
+        axis, kind, cell_axis = 1, "row_top_edge", "x"
+        members = row_outlier.get("members", [])
+    elif column_outlier is not None:
+        axis, kind, cell_axis = 0, "column_left_edge", "y"
+        members = column_outlier.get("members", [])
+    else:
+        return list(positions), None
+
+    member_labels = {str(value) for value in members}
+    candidates = [
+        global_idx for global_idx in component_global_indices
+        if global_idx != isolated_global_index
+        and str(chosen_cells[global_idx].label) in member_labels
+        and global_idx in global_to_local
+    ]
+    if not candidates:
+        return list(positions), None
+
+    isolated_cell = chosen_cells[isolated_global_index]
+    anchor_global = min(
+        candidates,
+        key=lambda idx: abs(
+            float(getattr(chosen_cells[idx], cell_axis))
+            - float(getattr(isolated_cell, cell_axis))
+        ),
+    )
+    anchor_local = global_to_local[anchor_global]
+    result = list(positions)
+    before = tuple(map(int, result[local_isolated]))
+    anchor_position = tuple(map(int, result[anchor_local]))
+    result[local_isolated] = (
+        before[0] if axis == 1 else anchor_position[0],
+        anchor_position[1] if axis == 1 else before[1],
+    )
+    diagnostic = {
+        "axis": "y" if axis == 1 else "x",
+        "alignment_kind": kind,
+        "isolated_sheet": int(isolated_cell.label),
+        "anchor_sheet": int(chosen_cells[anchor_global].label),
+        "isolated_position_before_px": list(before),
+        "anchor_position_px": list(anchor_position),
+        "isolated_position_after_px": list(result[local_isolated]),
+        "applied": True,
+        "reason": "crop-origin outlier aligned to nearest sheet's same-row top edge"
+                 if axis == 1 else
+                 "crop-origin outlier aligned to nearest sheet's same-column left edge",
+    }
+    return result, diagnostic
+
+
 def _enforce_regular_grid_alignment(
     positions: Sequence[Tuple[int, int]],
     constraints: Sequence[dict],
@@ -7246,6 +7319,15 @@ def _estimate_layout(
             isolated_local_index = int(isolation_diagnostic["isolated_local_index"])
             isolated_global_index = component[isolated_local_index]
             isolated_sheet_number = int(chosen_cells[isolated_global_index].label)
+            local_positions, edge_anchor_diagnostic = _anchor_crop_origin_outlier_to_grid_edge(
+                local_positions, component, chosen_cells, isolated_global_index,
+                {
+                    "row_y": crop_origin_outliers.get("row_y", {}).get(isolated_global_index),
+                    "column_x": crop_origin_outliers.get("column_x", {}).get(isolated_global_index),
+                },
+            )
+            if edge_anchor_diagnostic is not None:
+                isolation_diagnostic["grid_edge_anchor"] = edge_anchor_diagnostic
             warnings.append(
                 f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
                 "Сначала рассчитана общая сетка без этого листа, затем его положение определено "
