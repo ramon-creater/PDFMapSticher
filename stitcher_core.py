@@ -7328,6 +7328,9 @@ def _estimate_layout(
             )
             if edge_anchor_diagnostic is not None:
                 isolation_diagnostic["grid_edge_anchor"] = edge_anchor_diagnostic
+                isolation_diagnostic["isolated_position_px"] = list(
+                    local_positions[isolated_local_index]
+                )
             warnings.append(
                 f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
                 "Сначала рассчитана общая сетка без этого листа, затем его положение определено "
