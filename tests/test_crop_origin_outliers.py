@@ -1,5 +1,6 @@
 import sys
 import unittest
+import numpy as np
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,10 +14,43 @@ from stitcher_core import (
     _should_apply_regular_grid_alignment,
     _solve_global_positions_isolating_pages,
     _anchor_crop_origin_outlier_to_grid_edge,
+    _apply_cycle_consistent_seam_overrides,
 )
 
 
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
+    def test_conflicting_seam_is_overridden_only_when_alternate_cycle_confirms_visual(self):
+        edges = [
+            {"i": 0, "j": 1, "delta": np.array([1200.0, -0.8]),
+             "axis_weights": [7.0, 7.8], "weight": 7.8, "detail": {}},
+            {"i": 1, "j": 2, "delta": np.array([41.0, 1092.0]),
+             "axis_weights": [4.7, 196.0], "weight": 196.0, "detail": {}},
+            {"i": 3, "j": 2, "delta": np.array([1239.0, 6.5]),
+             "axis_weights": [196.0, 3.5], "weight": 196.0, "detail": {}},
+            {"i": 0, "j": 3, "delta": np.array([-1.2, 1064.0]),
+             "axis_weights": [3.0, 151.9], "weight": 151.9,
+             "detail": {
+                 "sheet_a": 23, "sheet_b": 25,
+                 "visual_page_b_minus_page_a": [-1.2, 1083.8],
+                 "inliers": 41, "rms_residual_px": 0.49,
+                 "page_b_minus_page_a": [-1.2, 1064.0],
+                 "axis_weights": [3.0, 151.9],
+                 "applied_sources": ["shared_pixel_registration", "seam_guide_normal_axis"],
+                 "seam_constraint": {"axis_index": 1, "axis": "y", "delta_px": 1064.0,
+                                     "applied": True, "applied_as_primary_normal_measurement": True},
+             }},
+        ]
+        overrides = _apply_cycle_consistent_seam_overrides(
+            4, edges, panel_extent_px=(1312.0, 1143.0)
+        )
+        self.assertEqual(len(overrides), 1)
+        self.assertEqual(overrides[0]["sheet_a"], 23)
+        self.assertEqual(overrides[0]["sheet_b"], 25)
+        self.assertAlmostEqual(overrides[0]["independent_network_delta_px"], 1084.7, places=1)
+        self.assertEqual(edges[3]["axis_weights"][1], 0.0)
+        self.assertFalse(edges[3]["detail"]["seam_constraint"]["applied"])
+        self.assertIn("independent_network_cycle_consensus", edges[3]["detail"]["applied_sources"])
+
     def test_first_row_crop_outlier_uses_neighbour_top_edge(self):
         cells = [
             SheetBox(23, 23, 80, 67, "1"),
