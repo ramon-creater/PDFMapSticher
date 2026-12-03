@@ -3367,8 +3367,11 @@ def _regular_grid_alignment_constraints(
                 "grid_kind": "row", "axis": "y", "delta_px": desired,
                 "previous_delta_px": previous, "weight": float(weight),
                 "members": members, "coordinate_tolerance_px": float(tolerances["row"]),
-                "source_page_crop_origin_delta_px": desired,
+                "source_page_crop_origin_delta_px": float(
+                    panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]
+                ),
                 "mini_map_coordinate_delta_ignored_as_marking_noise": True,
+                "crop_origin_delta_suppressed": bool(involved_outliers),
                 "hard_alignment_applied": False,
             }
             corner = detail.get("seam_corner_match")
@@ -3437,8 +3440,11 @@ def _regular_grid_alignment_constraints(
                 "grid_kind": "column", "axis": "x", "delta_px": desired,
                 "previous_delta_px": previous, "weight": float(weight),
                 "members": members, "coordinate_tolerance_px": float(tolerances["column"]),
-                "source_page_crop_origin_delta_px": desired,
+                "source_page_crop_origin_delta_px": float(
+                    panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]
+                ),
                 "mini_map_coordinate_delta_ignored_as_marking_noise": True,
+                "crop_origin_delta_suppressed": bool(involved_outliers),
                 "hard_alignment_applied": False,
             }
             corner = detail.get("seam_corner_match")
