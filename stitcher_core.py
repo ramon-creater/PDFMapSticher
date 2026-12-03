@@ -3229,6 +3229,20 @@ def _mini_map_panel_origin_delta(
     }
 
 
+def _should_apply_regular_grid_alignment(
+    calibrate_scale_from_seams: bool, seam_first_mode: bool = False
+) -> bool:
+    """Return whether mini-map row/column equalities may be imposed.
+
+    Dark-hatched mini-maps provide reliable sheet topology, but their marked
+    cell coordinates are approximate. In seam-first mode, measured pixel,
+    seam-boundary and paired-corner translations must remain authoritative;
+    exact row/column equalities can otherwise overwrite those measurements.
+    The legacy/red-outline path retains its established grid-alignment step.
+    """
+    return bool(calibrate_scale_from_seams and not seam_first_mode)
+
+
 def _regular_grid_alignment_constraints(
     edges: List[dict],
     chosen_cells: Sequence[SheetBox],
@@ -7069,7 +7083,7 @@ def _estimate_layout(
     # guides continue to own their normal axis (notably sheet 2–8's horizontal
     # seam), while regular sub-grids keep their rows and columns aligned.
     regular_grid_constraints = []
-    if calibrate_scale_from_seams:
+    if _should_apply_regular_grid_alignment(calibrate_scale_from_seams, seam_first_mode):
         regular_grid_constraints = _regular_grid_alignment_constraints(
             edges, chosen_cells, origin_offsets, weight=18.0, tolerance_ratio=0.035,
             panel_extent_px=(
@@ -7079,6 +7093,13 @@ def _estimate_layout(
         )
         if regular_grid_constraints:
             _log(log, f"Мини-схема: применено {len(regular_grid_constraints)} ограничений выравнивания регулярной сетки.")
+    elif calibrate_scale_from_seams and seam_first_mode:
+        _log(
+            log,
+            "Тёмно-штрихованная мини-схема используется только для топологии; "
+            "жёсткое выравнивание строк и столбцов пропущено, чтобы не подменять "
+            "измерения по пикселям, линиям стыка и парным засечкам."
+        )
 
     # Solve each edge-connected mini-map component independently. Do not add
     # synthetic links between disconnected groups: such links create enormous
@@ -7764,7 +7785,11 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "scale_allowed": False,
                 "rotation_allowed": False,
                 "deformation_allowed": False,
-                "global_optimization": "axis-weighted robust least squares (Huber reweighting), followed by exact crop-origin-corrected mini-map row/column alignment constraints",
+                "global_optimization": (
+                    "axis-weighted robust least squares (Huber reweighting); dark-hatched mode does not impose exact mini-map row/column equalities"
+                    if minimap_method == "dark_hatched_staggered_grid" else
+                    "axis-weighted robust least squares (Huber reweighting), followed by exact crop-origin-corrected mini-map row/column alignment constraints"
+                ),
                 "mini_map_role": (
                     "sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes"
                     if use_page_minimap_geometry else
@@ -7793,7 +7818,11 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "seam_label_feature_matching": "SIFT features are matched in paired edge bands; horizontal labels constrain only Y, vertical labels constrain only X; when a confirmed dashed guide or solid frame measures the same normal axis, the physical boundary has priority and the label is diagnostic only",
                 "seam_corner_role": "short perpendicular ticks remain a fallback for the tangential axis when paired object-boundary geometry is unavailable; isolated corner-tick estimates are superseded by repeated mini-map row/column alignment when inconsistent",
                 "frame_tick_alignment_role": "the detached short tick on sheet 3 is diagnostic only unless its measured Y translation agrees with the calibrated mini-map bridge within a strict tolerance; conflicting isolated ticks are rejected and the mini-map/global grid remains the fallback",
-            "regular_grid_alignment_role": "on automatically detected per-page mini-maps, repeated cell coordinates define common rows and columns; the tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement",
+            "regular_grid_alignment_role": (
+                    "dark-hatched mode: mini-map cell coordinates define adjacency only; no hard row/column equalities are imposed, and tangential offsets come from measured pixels, paired corners or weak fallback priors"
+                    if minimap_method == "dark_hatched_staggered_grid" else
+                    "on automatically detected per-page mini-maps, repeated cell coordinates define common rows and columns; the tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement"
+                ),
                 "object_boundary_role": "on horizontal seams, two parallel blue-marker-anchored red object-boundary contours are fitted and extrapolated to the seam; both boundary translations must agree before they constrain X",
                 "seam_pairing_role": "neighbor page IDs and edge direction come from the numbered mini-map cells; labels are matched visually as a local 2-D signature, without OCR",
                 "visual_match_role": (
