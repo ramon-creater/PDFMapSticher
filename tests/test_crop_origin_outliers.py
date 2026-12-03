@@ -11,10 +11,33 @@ from stitcher_core import (
     _mini_map_panel_origin_delta,
     _regular_grid_alignment_constraints,
     _should_apply_regular_grid_alignment,
+    _solve_global_positions_isolating_pages,
 )
 
 
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
+    def test_crop_origin_outlier_does_not_move_the_stable_sheet_network(self):
+        edges = [
+            {"i": 0, "j": 1, "delta": [1200.0, 50.0],
+             "axis_weights": [100.0, 20.0], "weight": 100.0,
+             "detail": {"sheet_a": 1, "sheet_b": 2}},
+            {"i": 0, "j": 2, "delta": [2300.0, 50.0],
+             "axis_weights": [100.0, 20.0], "weight": 100.0,
+             "detail": {"sheet_a": 1, "sheet_b": 3}},
+            {"i": 1, "j": 2, "delta": [1000.0, 0.0],
+             "axis_weights": [100.0, 100.0], "weight": 100.0,
+             "detail": {"sheet_a": 2, "sheet_b": 3}},
+        ]
+        result = _solve_global_positions_isolating_pages(3, edges, [0])
+        self.assertIsNotNone(result)
+        positions, diagnostic = result
+        # Sheets 2 and 3 retain their directly measured 1000 px separation;
+        # conflicting links from sheet 1 cannot pull either one.
+        self.assertEqual(positions[2][0] - positions[1][0], 1000)
+        self.assertEqual(positions[2][1] - positions[1][1], 0)
+        self.assertEqual(diagnostic["stable_network_size"], 2)
+        self.assertEqual(diagnostic["isolated_position_px"], positions[0])
+
     def test_dark_hatched_mode_does_not_apply_exact_grid_alignment(self):
         self.assertFalse(_should_apply_regular_grid_alignment(True, seam_first_mode=True))
         self.assertTrue(_should_apply_regular_grid_alignment(True, seam_first_mode=False))
