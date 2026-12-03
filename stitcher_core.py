@@ -6098,6 +6098,139 @@ def _solve_global_positions(
 
 
 
+def _apply_cycle_consistent_seam_overrides(
+    page_count: int,
+    edges: Sequence[dict],
+    panel_extent_px: Tuple[float, float],
+    log: Optional[Callable[[str], None]] = None,
+) -> List[dict]:
+    """Reject a conflicting seam-normal measurement only when an alternate path confirms it.
+
+    In dark-hatched mode physical seam guides normally own their normal axis.
+    A detected guide can nevertheless be a false or mismatched boundary. Before
+    letting a large seam/visual disagreement move a sheet, remove that single
+    edge-axis constraint and solve the remaining graph. The seam is overridden
+    only when the graph remains connected and independently predicts the visual
+    translation within a tight tolerance. This avoids trusting an isolated SIFT
+    match while allowing a closed chain of other joins to expose one bad guide.
+    """
+    overrides: List[dict] = []
+    if page_count < 3 or not edges:
+        return overrides
+
+    def axis_connected(candidate_edges: Sequence[dict], axis: int) -> bool:
+        adjacency: List[List[int]] = [[] for _ in range(page_count)]
+        for item in candidate_edges:
+            weights = item.get("axis_weights")
+            weight = float(weights[axis]) if weights is not None else float(item.get("weight", 0.0))
+            if weight <= 0.0:
+                continue
+            i, j = int(item["i"]), int(item["j"])
+            if not (0 <= i < page_count and 0 <= j < page_count):
+                continue
+            adjacency[i].append(j)
+            adjacency[j].append(i)
+        seen = set()
+        stack = [0]
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(neighbour for neighbour in adjacency[node] if neighbour not in seen)
+        return len(seen) == page_count
+
+    for edge_index, edge in enumerate(edges):
+        detail = edge.get("detail", {})
+        seam = detail.get("seam_constraint")
+        visual = detail.get("visual_page_b_minus_page_a")
+        if not isinstance(seam, dict) or not seam.get("applied") or not isinstance(visual, (list, tuple)):
+            continue
+        axis = int(seam.get("axis_index", -1))
+        if axis not in (0, 1) or len(visual) <= axis:
+            continue
+        seam_delta = float(seam.get("delta_px", edge["delta"][axis]))
+        visual_delta = float(visual[axis])
+        panel_axis_size = float(panel_extent_px[axis])
+        conflict_threshold = max(12.0, 0.01 * panel_axis_size)
+        if abs(visual_delta - seam_delta) <= conflict_threshold:
+            continue
+
+        # A local descriptor cluster alone is not enough. Require a usable
+        # translation match, then verify it against the rest of the sheet graph.
+        if int(detail.get("inliers", 0)) < 10 or float(detail.get("rms_residual_px", 999.0)) > 2.5:
+            continue
+
+        alternate_edges = []
+        for idx, other in enumerate(edges):
+            clone = {**other, "delta": np.asarray(other["delta"], dtype=np.float64).copy()}
+            original_weights = other.get("axis_weights")
+            clone_weights = list(original_weights) if original_weights is not None else [
+                float(other.get("weight", 0.0)), float(other.get("weight", 0.0))
+            ]
+            if idx == edge_index:
+                clone_weights[axis] = 0.0
+            clone["axis_weights"] = clone_weights
+            alternate_edges.append(clone)
+        if not axis_connected(alternate_edges, axis):
+            continue
+
+        try:
+            alternate_positions = _solve_global_positions(page_count, alternate_edges)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        i, j = int(edge["i"]), int(edge["j"])
+        network_delta = float(alternate_positions[j][axis] - alternate_positions[i][axis])
+        visual_error = abs(network_delta - visual_delta)
+        seam_error = abs(network_delta - seam_delta)
+        cycle_tolerance = max(5.0, 0.004 * panel_axis_size)
+        if visual_error > cycle_tolerance or seam_error < max(12.0, 2.0 * visual_error):
+            continue
+
+        diagnostic = {
+            "axis": "x" if axis == 0 else "y",
+            "sheet_a": detail.get("sheet_a"),
+            "sheet_b": detail.get("sheet_b"),
+            "physical_seam_delta_px": seam_delta,
+            "visual_match_delta_px": visual_delta,
+            "independent_network_delta_px": network_delta,
+            "difference_network_to_visual_px": visual_error,
+            "difference_network_to_seam_px": seam_error,
+            "conflict_threshold_px": conflict_threshold,
+            "cycle_tolerance_px": cycle_tolerance,
+            "inliers": int(detail.get("inliers", 0)),
+            "visual_rms_residual_px": float(detail.get("rms_residual_px", 0.0)),
+            "applied": True,
+            "policy": "physical seam axis omitted; closed alternate neighbour path corroborates the visual translation",
+        }
+
+        # Leave the conflicting seam axis out of the global solve. The other
+        # path already fixes both pages, so no unrelated sheet is pulled by it.
+        edge["delta"][axis] = network_delta
+        edge["axis_weights"][axis] = 0.0
+        detail["page_b_minus_page_a"][axis] = network_delta
+        detail["axis_weights"][axis] = 0.0
+        detail["weight"] = float(max(detail["axis_weights"]))
+        sources = detail.setdefault("applied_sources", [])
+        sources[:] = [source for source in sources if source != "seam_guide_normal_axis"]
+        if "independent_network_cycle_consensus" not in sources:
+            sources.append("independent_network_cycle_consensus")
+        detail["cycle_consistency_override"] = diagnostic
+        seam["applied"] = False
+        seam["applied_as_primary_normal_measurement"] = False
+        seam["rejection_reason"] = "conflicts with a connected alternate network path that corroborates the visual translation"
+        seam["cycle_consistency_override"] = diagnostic
+        overrides.append(diagnostic)
+        _log(
+            log,
+            f"Стык листов {detail.get('sheet_a')}–{detail.get('sheet_b')}: "
+            f"физическая линия расходится с замкнутой сетью стыков на {seam_error:.1f} px; "
+            f"использовано независимое смещение {network_delta:.1f} px."
+        )
+
+    return overrides
+
+
 def _solve_global_positions_isolating_pages(
     page_count: int,
     edges: Sequence[dict],
@@ -7303,6 +7436,24 @@ def _estimate_layout(
                     "i": local_index[edge["i"]],
                     "j": local_index[edge["j"]],
                 })
+        if seam_first_mode:
+            cycle_overrides = _apply_cycle_consistent_seam_overrides(
+                len(component), component_edges,
+                panel_extent_px=(
+                    float(median([panel.shape[1] for panel in panels])),
+                    float(median([panel.shape[0] for panel in panels])),
+                ),
+                log=log,
+            )
+            for override in cycle_overrides:
+                pair_prefix = f"Стык листов {override['sheet_a']}–{override['sheet_b']}: физическая линия стыковки"
+                warnings[:] = [warning for warning in warnings if not warning.startswith(pair_prefix)]
+                warnings.append(
+                    f"Стык листов {override['sheet_a']}–{override['sheet_b']}: физическая линия "
+                    f"расходится с независимым замкнутым контуром на {override['difference_network_to_seam_px']:.1f} px; "
+                    f"лист {override['sheet_b']} размещён по согласованному смещению "
+                    f"({override['independent_network_delta_px']:.1f} px), остальные листы не сдвигались этим стыком."
+                )
         component_outlier_globals = set()
         if seam_first_mode:
             component_outlier_globals.update(crop_origin_outliers.get("row_y", {}).keys())
