@@ -7568,10 +7568,15 @@ def _estimate_layout(
                 corner["downweighted_by_robust_global_solver"] = True
                 corner["applied_in_final_global_solution"] = False
         seam_constraint = edge["detail"].get("seam_constraint")
-        if seam_constraint and seam_constraint.get("applied"):
+        if seam_constraint:
             axis = int(seam_constraint.get("axis_index", -1))
             if axis in (0, 1):
-                seam_constraint["global_residual_on_measured_axis_px"] = float(residual[axis])
+                # Compare the solved placement with the originally detected
+                # physical guide even when a cycle-consistent alternate path
+                # intentionally superseded that guide.
+                seam_constraint["global_residual_on_measured_axis_px"] = float(
+                    actual[axis] - float(seam_constraint.get("delta_px", observed[axis]))
+                )
 
     if len(components) > 1:
         groups_text = "; ".join("листы " + ", ".join(chosen_cells[i].label for i in group) for group in components)
@@ -8181,7 +8186,7 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                     if use_page_minimap_geometry else "page-crop dimensions"
                 ),
                 "seam_line_role": (
-                    "dark-hatched mode: confirmed paired physical boundaries override the non-metric mini-map prior on the normal axis and enter the global robust graph solve; other modes retain the legacy visual-match and mini-map sanity policy; dashed guide takes precedence over solid frame"
+                    "dark-hatched mode: confirmed paired physical boundaries normally own the normal axis; a conflicting guide is overridden only when a connected alternate neighbour path independently corroborates the visual translation; dashed guide takes precedence over solid frame"
                     if minimap_method == "dark_hatched_staggered_grid" else
                     "side-specific boundary priority: use a confirmed dashed seam guide when present; otherwise use the continuous solid outer frame; allow dashed+frame pairs; retry weak DOWN-side candidates on the source page if the viewport crop clipped the guide; paired-page continuity and mini-map normal-axis sanity checks remain mandatory; accepted seam constrains only the normal axis"
                 ),
