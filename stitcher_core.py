@@ -6103,6 +6103,7 @@ def _apply_cycle_consistent_seam_overrides(
     edges: Sequence[dict],
     panel_extent_px: Tuple[float, float],
     log: Optional[Callable[[str], None]] = None,
+    isolated_indices: Sequence[int] = (),
 ) -> List[dict]:
     """Reject a conflicting seam-normal measurement only when an alternate path confirms it.
 
@@ -6115,11 +6116,16 @@ def _apply_cycle_consistent_seam_overrides(
     match while allowing a closed chain of other joins to expose one bad guide.
     """
     overrides: List[dict] = []
-    if page_count < 3 or not edges:
+    isolated = {int(index) for index in isolated_indices}
+    stable_indices = [index for index in range(page_count) if index not in isolated]
+    stable_local = {global_index: local_index
+                    for local_index, global_index in enumerate(stable_indices)}
+    stable_count = len(stable_indices)
+    if stable_count < 3 or not edges:
         return overrides
 
     def axis_connected(candidate_edges: Sequence[dict], axis: int) -> bool:
-        adjacency: List[List[int]] = [[] for _ in range(page_count)]
+        adjacency: List[List[int]] = [[] for _ in range(stable_count)]
         for item in candidate_edges:
             weights = item.get("axis_weights")
             weight = float(weights[axis]) if weights is not None else float(item.get("weight", 0.0))
@@ -6149,6 +6155,9 @@ def _apply_cycle_consistent_seam_overrides(
         axis = int(seam.get("axis_index", -1))
         if axis not in (0, 1) or len(visual) <= axis:
             continue
+        original_i, original_j = int(edge["i"]), int(edge["j"])
+        if original_i not in stable_local or original_j not in stable_local:
+            continue
         seam_delta = float(seam.get("delta_px", edge["delta"][axis]))
         visual_delta = float(visual[axis])
         panel_axis_size = float(panel_extent_px[axis])
@@ -6163,7 +6172,15 @@ def _apply_cycle_consistent_seam_overrides(
 
         alternate_edges = []
         for idx, other in enumerate(edges):
-            clone = {**other, "delta": np.asarray(other["delta"], dtype=np.float64).copy()}
+            other_i, other_j = int(other["i"]), int(other["j"])
+            if other_i not in stable_local or other_j not in stable_local:
+                continue
+            clone = {
+                **other,
+                "i": stable_local[other_i],
+                "j": stable_local[other_j],
+                "delta": np.asarray(other["delta"], dtype=np.float64).copy(),
+            }
             original_weights = other.get("axis_weights")
             clone_weights = list(original_weights) if original_weights is not None else [
                 float(other.get("weight", 0.0)), float(other.get("weight", 0.0))
@@ -6176,11 +6193,14 @@ def _apply_cycle_consistent_seam_overrides(
             continue
 
         try:
-            alternate_positions = _solve_global_positions(page_count, alternate_edges)
+            alternate_positions = _solve_global_positions(stable_count, alternate_edges)
         except (ValueError, np.linalg.LinAlgError):
             continue
-        i, j = int(edge["i"]), int(edge["j"])
-        network_delta = float(alternate_positions[j][axis] - alternate_positions[i][axis])
+        i, j = original_i, original_j
+        network_delta = float(
+            alternate_positions[stable_local[j]][axis]
+            - alternate_positions[stable_local[i]][axis]
+        )
         visual_error = abs(network_delta - visual_delta)
         seam_error = abs(network_delta - seam_delta)
         cycle_tolerance = max(5.0, 0.004 * panel_axis_size)
@@ -7436,6 +7456,14 @@ def _estimate_layout(
                     "i": local_index[edge["i"]],
                     "j": local_index[edge["j"]],
                 })
+        component_outlier_globals = set()
+        if seam_first_mode:
+            component_outlier_globals.update(crop_origin_outliers.get("row_y", {}).keys())
+            component_outlier_globals.update(crop_origin_outliers.get("column_x", {}).keys())
+        component_outlier_locals = [
+            local_index[global_idx] for global_idx in component
+            if global_idx in component_outlier_globals
+        ]
         if seam_first_mode:
             cycle_overrides = _apply_cycle_consistent_seam_overrides(
                 len(component), component_edges,
@@ -7444,6 +7472,7 @@ def _estimate_layout(
                     float(median([panel.shape[0] for panel in panels])),
                 ),
                 log=log,
+                isolated_indices=component_outlier_locals,
             )
             for override in cycle_overrides:
                 pair_prefix = f"Стык листов {override['sheet_a']}–{override['sheet_b']}: физическая линия стыковки"
@@ -7454,14 +7483,6 @@ def _estimate_layout(
                     f"лист {override['sheet_b']} размещён по согласованному смещению "
                     f"({override['independent_network_delta_px']:.1f} px), остальные листы не сдвигались этим стыком."
                 )
-        component_outlier_globals = set()
-        if seam_first_mode:
-            component_outlier_globals.update(crop_origin_outliers.get("row_y", {}).keys())
-            component_outlier_globals.update(crop_origin_outliers.get("column_x", {}).keys())
-        component_outlier_locals = [
-            local_index[global_idx] for global_idx in component
-            if global_idx in component_outlier_globals
-        ]
         isolated_solution = _solve_global_positions_isolating_pages(
             len(component), component_edges, component_outlier_locals
         )
