@@ -48,7 +48,7 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
             "single_panel_crop_origin_outlier_in_three_or_more_sheet_row",
         )
 
-    def test_row_alignment_constraint_suppresses_outlier_instead_of_skipping_pair(self):
+    def test_row_alignment_suppresses_outlier_and_overrides_weak_visual_axis(self):
         edges = [
             {
                 "i": 0, "j": 1, "delta": [1251.0, -351.0],
@@ -64,10 +64,10 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
             },
             {
                 "i": 1, "j": 2, "delta": [1234.0, 1.0],
-                "axis_weights": [196.0, 8.0],
+                "axis_weights": [196.0, 3.5],
                 "detail": {
                     "page_b_minus_page_a": [1234.0, 1.0],
-                    "axis_weights": [196.0, 8.0],
+                    "axis_weights": [196.0, 3.5],
                     "weight": 196.0,
                     "applied_sources": ["shared_pixel_registration"],
                     "status": "matched",
@@ -85,11 +85,15 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertEqual(first_pair["axis"], "y")
         self.assertEqual(first_pair["delta_px"], 0.0)
         self.assertTrue(first_pair["crop_origin_delta_suppressed"])
-        # The visual measurement of the other pair remains higher priority.
-        self.assertFalse(any(
-            (item["sheet_a"], item["sheet_b"]) == (2, 3)
-            for item in constraints
-        ))
+        # The second pair has a strong X match but weak Y evidence. Since
+        # mini-map row alignment is stronger on Y, it must supply that axis.
+        second_pair = next(
+            item for item in constraints
+            if (item["sheet_a"], item["sheet_b"]) == (2, 3)
+        )
+        self.assertEqual(second_pair["delta_px"], 1.0)
+        self.assertFalse(second_pair["crop_origin_delta_suppressed"])
+        self.assertEqual(edges[1]["detail"]["regular_grid_alignment_constraint"]["axis"], "y")
 
     def test_two_sheet_group_is_not_guessed_as_an_outlier(self):
         result = _find_panel_crop_origin_outliers(
