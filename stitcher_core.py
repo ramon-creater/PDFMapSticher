@@ -7482,11 +7482,18 @@ def _estimate_layout(
                 isolation_diagnostic["isolated_position_px"] = list(
                     local_positions[isolated_local_index]
                 )
-            warnings.append(
-                f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
-                "Сначала рассчитана общая сетка без этого листа, затем его положение определено "
-                "по собственным стыкам без изменения координат остальных листов."
-            )
+            if edge_anchor_diagnostic is not None and edge_anchor_diagnostic.get("alignment_kind") == "row_top_edge":
+                warnings.append(
+                    f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
+                    f"Основная сетка рассчитана без него; верхняя граница листа выровнена по листу "
+                    f"{edge_anchor_diagnostic['anchor_sheet']}. Остальные листы не сдвигались."
+                )
+            else:
+                warnings.append(
+                    f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
+                    "Сначала рассчитана общая сетка без этого листа, затем его положение определено "
+                    "по собственным стыкам без изменения координат остальных листов."
+                )
             for edge in component_edges:
                 if isolated_local_index in (int(edge["i"]), int(edge["j"])):
                     edge["detail"]["isolated_crop_origin_sheet_fit"] = isolation_diagnostic
