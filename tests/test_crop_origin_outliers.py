@@ -12,10 +12,27 @@ from stitcher_core import (
     _regular_grid_alignment_constraints,
     _should_apply_regular_grid_alignment,
     _solve_global_positions_isolating_pages,
+    _anchor_crop_origin_outlier_to_grid_edge,
 )
 
 
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
+    def test_first_row_crop_outlier_uses_neighbour_top_edge(self):
+        cells = [
+            SheetBox(23, 23, 80, 67, "1"),
+            SheetBox(102, 23, 80, 67, "2"),
+            SheetBox(180, 23, 80, 67, "3"),
+        ]
+        positions = [(0, 3), (1250, -14), (2484, -10)]
+        adjusted, diagnostic = _anchor_crop_origin_outlier_to_grid_edge(
+            positions, [0, 1, 2], cells, 0,
+            {"row_y": {"members": ["1", "2", "3"]}},
+        )
+        self.assertEqual(adjusted[0], (0, -14))
+        self.assertEqual(diagnostic["anchor_sheet"], 2)
+        self.assertEqual(diagnostic["axis"], "y")
+        self.assertTrue(diagnostic["applied"])
+
     def test_crop_origin_outlier_does_not_move_the_stable_sheet_network(self):
         edges = [
             {"i": 0, "j": 1, "delta": [1200.0, 50.0],
