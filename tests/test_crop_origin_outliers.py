@@ -21,13 +21,19 @@ from stitcher_core import (
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
     def test_conflicting_seam_is_overridden_only_when_alternate_cycle_confirms_visual(self):
         edges = [
-            {"i": 0, "j": 1, "delta": np.array([1200.0, -0.8]),
+            # Isolated title sheet 1 has links to the stable network, but those
+            # links must not participate in the cycle check.
+            {"i": 0, "j": 1, "delta": np.array([1200.0, 50.0]),
+             "axis_weights": [195.0, 169.0], "weight": 195.0, "detail": {}},
+            {"i": 0, "j": 2, "delta": np.array([2400.0, 40.0]),
+             "axis_weights": [195.0, 18.0], "weight": 195.0, "detail": {}},
+            {"i": 1, "j": 2, "delta": np.array([1200.0, -0.8]),
              "axis_weights": [7.0, 7.8], "weight": 7.8, "detail": {}},
-            {"i": 1, "j": 2, "delta": np.array([41.0, 1092.0]),
+            {"i": 2, "j": 3, "delta": np.array([41.0, 1092.0]),
              "axis_weights": [4.7, 196.0], "weight": 196.0, "detail": {}},
-            {"i": 3, "j": 2, "delta": np.array([1239.0, 6.5]),
+            {"i": 4, "j": 3, "delta": np.array([1239.0, 6.5]),
              "axis_weights": [196.0, 3.5], "weight": 196.0, "detail": {}},
-            {"i": 0, "j": 3, "delta": np.array([-1.2, 1064.0]),
+            {"i": 1, "j": 4, "delta": np.array([-1.2, 1064.0]),
              "axis_weights": [3.0, 151.9], "weight": 151.9,
              "detail": {
                  "sheet_a": 23, "sheet_b": 25,
@@ -41,15 +47,15 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
              }},
         ]
         overrides = _apply_cycle_consistent_seam_overrides(
-            4, edges, panel_extent_px=(1312.0, 1143.0)
+            5, edges, panel_extent_px=(1312.0, 1143.0), isolated_indices=[0]
         )
         self.assertEqual(len(overrides), 1)
         self.assertEqual(overrides[0]["sheet_a"], 23)
         self.assertEqual(overrides[0]["sheet_b"], 25)
         self.assertAlmostEqual(overrides[0]["independent_network_delta_px"], 1084.7, places=1)
-        self.assertEqual(edges[3]["axis_weights"][1], 0.0)
-        self.assertFalse(edges[3]["detail"]["seam_constraint"]["applied"])
-        self.assertIn("independent_network_cycle_consensus", edges[3]["detail"]["applied_sources"])
+        self.assertEqual(edges[5]["axis_weights"][1], 0.0)
+        self.assertFalse(edges[5]["detail"]["seam_constraint"]["applied"])
+        self.assertIn("independent_network_cycle_consensus", edges[5]["detail"]["applied_sources"])
 
     def test_first_row_crop_outlier_uses_neighbour_top_edge(self):
         cells = [
