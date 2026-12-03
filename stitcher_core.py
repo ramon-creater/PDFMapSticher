@@ -6124,7 +6124,10 @@ def _apply_cycle_consistent_seam_overrides(
     if stable_count < 3 or not edges:
         return overrides
 
-    def axis_connected(candidate_edges: Sequence[dict], axis: int) -> bool:
+    def axis_path_component(
+        candidate_edges: Sequence[dict], axis: int, start_node: int
+    ) -> set:
+        """Return only the axis-connected component containing start_node."""
         adjacency: List[List[int]] = [[] for _ in range(stable_count)]
         for item in candidate_edges:
             weights = item.get("axis_weights")
@@ -6132,19 +6135,19 @@ def _apply_cycle_consistent_seam_overrides(
             if weight <= 0.0:
                 continue
             i, j = int(item["i"]), int(item["j"])
-            if not (0 <= i < page_count and 0 <= j < page_count):
+            if not (0 <= i < stable_count and 0 <= j < stable_count):
                 continue
             adjacency[i].append(j)
             adjacency[j].append(i)
         seen = set()
-        stack = [0]
+        stack = [int(start_node)]
         while stack:
             node = stack.pop()
             if node in seen:
                 continue
             seen.add(node)
             stack.extend(neighbour for neighbour in adjacency[node] if neighbour not in seen)
-        return len(seen) == page_count
+        return seen
 
     for edge_index, edge in enumerate(edges):
         detail = edge.get("detail", {})
@@ -6189,17 +6192,30 @@ def _apply_cycle_consistent_seam_overrides(
                 clone_weights[axis] = 0.0
             clone["axis_weights"] = clone_weights
             alternate_edges.append(clone)
-        if not axis_connected(alternate_edges, axis):
+        i, j = original_i, original_j
+        local_i, local_j = stable_local[i], stable_local[j]
+        path_nodes = axis_path_component(alternate_edges, axis, local_i)
+        if local_j not in path_nodes or len(path_nodes) < 3:
             continue
 
+        # Solve only the alternate path component connecting these two sheets.
+        # Unrelated pages may be disconnected on Y or X without invalidating
+        # an otherwise complete cycle around this particular join.
+        ordered_nodes = sorted(path_nodes)
+        path_local = {old_index: new_index
+                      for new_index, old_index in enumerate(ordered_nodes)}
+        path_edges = [
+            {**item, "i": path_local[int(item["i"])], "j": path_local[int(item["j"])]}
+            for item in alternate_edges
+            if int(item["i"]) in path_local and int(item["j"]) in path_local
+        ]
         try:
-            alternate_positions = _solve_global_positions(stable_count, alternate_edges)
+            alternate_positions = _solve_global_positions(len(ordered_nodes), path_edges)
         except (ValueError, np.linalg.LinAlgError):
             continue
-        i, j = original_i, original_j
         network_delta = float(
-            alternate_positions[stable_local[j]][axis]
-            - alternate_positions[stable_local[i]][axis]
+            alternate_positions[path_local[local_j]][axis]
+            - alternate_positions[path_local[local_i]][axis]
         )
         visual_error = abs(network_delta - visual_delta)
         seam_error = abs(network_delta - seam_delta)
@@ -6333,9 +6349,13 @@ def _solve_global_positions_isolating_pages(
             return None
 
         values = np.asarray([item["position_px"] for item in candidates], dtype=np.float64)
-        base_weights = np.asarray([item["weight"] for item in candidates], dtype=np.float64)
+        # Neighbour sheets 2 and 4 provide independent, equally important
+        # geometric estimates for the isolated first sheet. Do not let a
+        # high-confidence normal seam on one side completely suppress the
+        # tangential estimate from the other side.
+        base_weights = np.ones(len(candidates), dtype=np.float64)
         weights = base_weights.copy()
-        estimate = float(np.average(values, weights=weights))
+        estimate = float(np.mean(values))
         for _ in range(10):
             residual = np.abs(values - estimate)
             huber = np.ones_like(residual)
@@ -6357,82 +6377,9 @@ def _solve_global_positions_isolating_pages(
         "stable_network_size": len(stable_indices),
         "isolated_position_px": list(result[isolated_index]),
         "placement_axes": isolated_axis_diagnostics,
-        "policy": "solve stable sheet network first; locate crop-origin outlier without changing stable placements",
+        "policy": "solve stable sheet network first; place crop-origin outlier by equal-weight averaging of independent neighbour estimates without changing stable placements",
     }
     return [point for point in result if point is not None], diagnostic
-
-
-def _anchor_crop_origin_outlier_to_grid_edge(
-    positions: Sequence[Tuple[int, int]],
-    component_global_indices: Sequence[int],
-    chosen_cells: Sequence[SheetBox],
-    isolated_global_index: int,
-    outlier_info: dict,
-) -> Tuple[List[Tuple[int, int]], Optional[dict]]:
-    """Align an isolated crop-origin outlier to the nearest sheet's outer edge.
-
-    For a row outlier, equal local top edges are the intended registration
-    reference (same Y as the nearest sheet in that mini-map row). For a column
-    outlier, equal local left edges are used (same X as the nearest sheet in
-    that column). The other coordinate remains independently seam-estimated.
-    """
-    global_to_local = {int(global_idx): local_idx
-                       for local_idx, global_idx in enumerate(component_global_indices)}
-    local_isolated = global_to_local.get(int(isolated_global_index))
-    if local_isolated is None:
-        return list(positions), None
-
-    row_outlier = outlier_info.get("row_y")
-    column_outlier = outlier_info.get("column_x")
-    if row_outlier is not None:
-        axis, kind, cell_axis = 1, "row_top_edge", "x"
-        members = row_outlier.get("members", [])
-    elif column_outlier is not None:
-        axis, kind, cell_axis = 0, "column_left_edge", "y"
-        members = column_outlier.get("members", [])
-    else:
-        return list(positions), None
-
-    member_labels = {str(value) for value in members}
-    candidates = [
-        global_idx for global_idx in component_global_indices
-        if global_idx != isolated_global_index
-        and str(chosen_cells[global_idx].label) in member_labels
-        and global_idx in global_to_local
-    ]
-    if not candidates:
-        return list(positions), None
-
-    isolated_cell = chosen_cells[isolated_global_index]
-    anchor_global = min(
-        candidates,
-        key=lambda idx: abs(
-            float(getattr(chosen_cells[idx], cell_axis))
-            - float(getattr(isolated_cell, cell_axis))
-        ),
-    )
-    anchor_local = global_to_local[anchor_global]
-    result = list(positions)
-    before = tuple(map(int, result[local_isolated]))
-    anchor_position = tuple(map(int, result[anchor_local]))
-    result[local_isolated] = (
-        before[0] if axis == 1 else anchor_position[0],
-        anchor_position[1] if axis == 1 else before[1],
-    )
-    diagnostic = {
-        "axis": "y" if axis == 1 else "x",
-        "alignment_kind": kind,
-        "isolated_sheet": int(isolated_cell.label),
-        "anchor_sheet": int(chosen_cells[anchor_global].label),
-        "isolated_position_before_px": list(before),
-        "anchor_position_px": list(anchor_position),
-        "isolated_position_after_px": list(result[local_isolated]),
-        "applied": True,
-        "reason": "crop-origin outlier aligned to nearest sheet's same-row top edge"
-                 if axis == 1 else
-                 "crop-origin outlier aligned to nearest sheet's same-column left edge",
-    }
-    return result, diagnostic
 
 
 def _enforce_regular_grid_alignment(
@@ -7491,30 +7438,13 @@ def _estimate_layout(
             isolated_local_index = int(isolation_diagnostic["isolated_local_index"])
             isolated_global_index = component[isolated_local_index]
             isolated_sheet_number = int(chosen_cells[isolated_global_index].label)
-            local_positions, edge_anchor_diagnostic = _anchor_crop_origin_outlier_to_grid_edge(
-                local_positions, component, chosen_cells, isolated_global_index,
-                {
-                    "row_y": crop_origin_outliers.get("row_y", {}).get(isolated_global_index),
-                    "column_x": crop_origin_outliers.get("column_x", {}).get(isolated_global_index),
-                },
+            for axis_name, axis_data in isolation_diagnostic.get("placement_axes", {}).items():
+                axis_data["aggregation"] = "equal-weight arithmetic mean of independent neighbour estimates"
+            warnings.append(
+                f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
+                "Основная сетка рассчитана без него; его положение определено как среднее "
+                "независимых оценок по соседним листам без изменения основной сетки."
             )
-            if edge_anchor_diagnostic is not None:
-                isolation_diagnostic["grid_edge_anchor"] = edge_anchor_diagnostic
-                isolation_diagnostic["isolated_position_px"] = list(
-                    local_positions[isolated_local_index]
-                )
-            if edge_anchor_diagnostic is not None and edge_anchor_diagnostic.get("alignment_kind") == "row_top_edge":
-                warnings.append(
-                    f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
-                    f"Основная сетка рассчитана без него; верхняя граница листа выровнена по листу "
-                    f"{edge_anchor_diagnostic['anchor_sheet']}. Остальные листы не сдвигались."
-                )
-            else:
-                warnings.append(
-                    f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
-                    "Сначала рассчитана общая сетка без этого листа, затем его положение определено "
-                    "по собственным стыкам без изменения координат остальных листов."
-                )
             for edge in component_edges:
                 if isolated_local_index in (int(edge["i"]), int(edge["j"])):
                     edge["detail"]["isolated_crop_origin_sheet_fit"] = isolation_diagnostic
