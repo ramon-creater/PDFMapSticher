@@ -6234,6 +6234,8 @@ def _apply_cycle_consistent_seam_overrides(
             "difference_network_to_seam_px": seam_error,
             "conflict_threshold_px": conflict_threshold,
             "cycle_tolerance_px": cycle_tolerance,
+            "alternate_path_node_indices": ordered_nodes,
+            "alternate_path_node_count": len(ordered_nodes),
             "inliers": int(detail.get("inliers", 0)),
             "visual_rms_residual_px": float(detail.get("rms_residual_px", 0.0)),
             "applied": True,
