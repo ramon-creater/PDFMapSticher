@@ -3331,17 +3331,22 @@ def _regular_grid_alignment_constraints(
             detail = edge.get("detail", {})
             involved_outliers = [idx for idx in (i, j) if idx in origin_outliers]
             if involved_outliers:
+                # The outlying crop start belongs to the page layout, not the
+                # geographic map position. In this common row the tangent Y
+                # alignment is therefore zero, rather than the raw crop delta.
+                desired = 0.0
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "row", "axis": "y", "expected_delta_px": desired,
-                    "applied": False,
-                    "reason": "single-page panel crop-origin outlier within an otherwise stable mini-map row; preserve seam/tick/global evidence instead of propagating the crop offset",
+                    "applied": True,
+                    "reason": "single-page panel crop-origin outlier suppressed; same-row map fragments aligned in local crop coordinates",
                     "members": members,
                     "crop_origin_median_px": origin_median,
                     "crop_origin_outlier_threshold_px": origin_threshold,
                     "outlier_sheets": [chosen_cells[idx].label for idx in involved_outliers],
                     "outlier_crop_origins_px": [int(panel_origin_offsets[idx][axis]) for idx in involved_outliers],
+                    "source_crop_origin_delta_px": float(panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]),
+                    "crop_origin_delta_suppressed": True,
                 }
-                continue
             visual = detail.get("visual_page_b_minus_page_a")
             if visual is not None:
                 detail["regular_grid_alignment_check"] = {
@@ -3396,17 +3401,22 @@ def _regular_grid_alignment_constraints(
             detail = edge.get("detail", {})
             involved_outliers = [idx for idx in (i, j) if idx in origin_outliers]
             if involved_outliers:
+                # The outlying crop start belongs to the page layout, not the
+                # geographic map position. In this common column the tangent X
+                # alignment is therefore zero in local crop coordinates.
+                desired = 0.0
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "column", "axis": "x", "expected_delta_px": desired,
-                    "applied": False,
-                    "reason": "single-page panel crop-origin outlier within an otherwise stable mini-map column; preserve seam/tick/global evidence instead of propagating the crop offset",
+                    "applied": True,
+                    "reason": "single-page panel crop-origin outlier suppressed; same-column map fragments aligned in local crop coordinates",
                     "members": members,
                     "crop_origin_median_px": origin_median,
                     "crop_origin_outlier_threshold_px": origin_threshold,
                     "outlier_sheets": [chosen_cells[idx].label for idx in involved_outliers],
                     "outlier_crop_origins_px": [int(panel_origin_offsets[idx][axis]) for idx in involved_outliers],
+                    "source_crop_origin_delta_px": float(panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]),
+                    "crop_origin_delta_suppressed": True,
                 }
-                continue
             visual = detail.get("visual_page_b_minus_page_a")
             if visual is not None:
                 detail["regular_grid_alignment_check"] = {
