@@ -3346,11 +3346,17 @@ def _regular_grid_alignment_constraints(
                     "crop_origin_delta_suppressed": True,
                 }
             visual = detail.get("visual_page_b_minus_page_a")
-            if visual is not None:
+            visual_axis_weights = detail.get("axis_weights") or edge.get("axis_weights") or []
+            visual_axis_weight = (
+                float(visual_axis_weights[axis])
+                if visual is not None and len(visual_axis_weights) > axis else 0.0
+            )
+            if visual is not None and visual_axis_weight >= weight:
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "row", "axis": "y", "expected_delta_px": desired,
-                    "visual_delta_px": float(visual[axis]), "applied": False,
-                    "reason": "accepted full-image visual registration has priority",
+                    "visual_delta_px": float(visual[axis]),
+                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "reason": "visual registration has stronger evidence on the row-alignment axis",
                     "members": members,
                 }
                 continue
@@ -3419,11 +3425,17 @@ def _regular_grid_alignment_constraints(
                     "crop_origin_delta_suppressed": True,
                 }
             visual = detail.get("visual_page_b_minus_page_a")
-            if visual is not None:
+            visual_axis_weights = detail.get("axis_weights") or edge.get("axis_weights") or []
+            visual_axis_weight = (
+                float(visual_axis_weights[axis])
+                if visual is not None and len(visual_axis_weights) > axis else 0.0
+            )
+            if visual is not None and visual_axis_weight >= weight:
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "column", "axis": "x", "expected_delta_px": desired,
-                    "visual_delta_px": float(visual[axis]), "applied": False,
-                    "reason": "accepted full-image visual registration has priority",
+                    "visual_delta_px": float(visual[axis]),
+                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "reason": "visual registration has stronger evidence on the column-alignment axis",
                     "members": members,
                 }
                 continue
