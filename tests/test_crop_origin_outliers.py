@@ -85,6 +85,7 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertEqual(first_pair["axis"], "y")
         self.assertEqual(first_pair["delta_px"], 0.0)
         self.assertTrue(first_pair["crop_origin_delta_suppressed"])
+        self.assertEqual(edges[0]["delta"][1], 0.0)
         # The second pair has a strong X match but weak Y evidence. Since
         # mini-map row alignment is stronger on Y, it must supply that axis.
         second_pair = next(
@@ -93,6 +94,7 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         )
         self.assertEqual(second_pair["delta_px"], 1.0)
         self.assertFalse(second_pair["crop_origin_delta_suppressed"])
+        self.assertEqual(edges[1]["delta"][1], 1.0)
         self.assertEqual(edges[1]["detail"]["regular_grid_alignment_constraint"]["axis"], "y")
 
     def test_two_sheet_group_is_not_guessed_as_an_outlier(self):
