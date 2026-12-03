@@ -7062,8 +7062,9 @@ def _estimate_layout(
         pair_details.append(detail)
         paired_indices.add((i, j))
 
-    # On red-outline plans, repeated mini-map row/column coordinates are a
-    # stronger tangential prior than a single ambiguous perpendicular tick.
+    # Repeated mini-map row/column coordinates are a stronger tangential prior
+    # than a single ambiguous perpendicular tick when the visual evidence on
+    # that particular axis is weaker than the grid-alignment constraint.
     # Apply these constraints after pairwise evidence is collected so seam
     # guides continue to own their normal axis (notably sheet 2–8's horizontal
     # seam), while regular sub-grids keep their rows and columns aligned.
