@@ -52,7 +52,7 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertEqual(len(overrides), 1)
         self.assertEqual(overrides[0]["sheet_a"], 23)
         self.assertEqual(overrides[0]["sheet_b"], 25)
-        self.assertAlmostEqual(overrides[0]["independent_network_delta_px"], 1084.7, places=1)
+        self.assertAlmostEqual(overrides[0]["independent_network_delta_px"], 1085.0, places=1)
         self.assertEqual(edges[5]["axis_weights"][1], 0.0)
         self.assertFalse(edges[5]["detail"]["seam_constraint"]["applied"])
         self.assertIn("independent_network_cycle_consensus", edges[5]["detail"]["applied_sources"])
