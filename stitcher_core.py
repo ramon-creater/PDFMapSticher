@@ -3090,6 +3090,145 @@ def _boxes_are_neighbours(a: SheetBox, b: SheetBox) -> bool:
     return _neighbor_direction(a, b) is not None
 
 
+def _find_panel_crop_origin_outliers(
+    chosen_cells: Sequence[SheetBox],
+    panel_origin_offsets: Sequence[Tuple[int, int]],
+    *,
+    panel_extent_px: Optional[Tuple[float, float]] = None,
+    tolerance_ratio: float = 0.035,
+) -> dict:
+    """Find isolated crop-origin shifts inside repeated mini-map rows/columns.
+
+    A row/column with three or more sheets has a usable majority: if exactly
+    one panel origin differs materially from the median, that page is treated
+    as a crop-layout outlier. This also covers a three-sheet row, where the
+    former four-sheet minimum missed the title page in the 26-sheet example.
+    Two-sheet groups remain ambiguous and are deliberately not classified.
+    """
+    if len(chosen_cells) != len(panel_origin_offsets):
+        raise ValueError("Количество координат начала фрагментов не совпадает с мини-схемой.")
+    if len(chosen_cells) < 3:
+        return {"row_y": {}, "column_x": {}}
+
+    median_w = max(1.0, float(median([cell.w for cell in chosen_cells])))
+    median_h = max(1.0, float(median([cell.h for cell in chosen_cells])))
+    tolerances = {
+        "row": max(2.0, tolerance_ratio * median_h),
+        "column": max(2.0, tolerance_ratio * median_w),
+    }
+    if panel_extent_px is None:
+        origin_thresholds = {0: 6.0, 1: 6.0}
+    else:
+        origin_thresholds = {
+            0: max(4.0, 0.008 * float(panel_extent_px[0])),
+            1: max(4.0, 0.008 * float(panel_extent_px[1])),
+        }
+
+    def coordinate_clusters(attr: str, tolerance: float) -> List[List[int]]:
+        ordered = sorted(
+            range(len(chosen_cells)),
+            key=lambda idx: (getattr(chosen_cells[idx], attr), idx),
+        )
+        groups: List[List[int]] = []
+        for idx in ordered:
+            value = float(getattr(chosen_cells[idx], attr))
+            if not groups:
+                groups.append([idx])
+                continue
+            centre = float(median([float(getattr(chosen_cells[item], attr))
+                                   for item in groups[-1]]))
+            if abs(value - centre) <= tolerance:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+        return [group for group in groups if len(group) >= 3]
+
+    result = {"row_y": {}, "column_x": {}}
+    for groups, axis, key in (
+        (coordinate_clusters("y", tolerances["row"]), 1, "row_y"),
+        (coordinate_clusters("x", tolerances["column"]), 0, "column_x"),
+    ):
+        threshold = float(origin_thresholds[axis])
+        for group in groups:
+            values = [float(panel_origin_offsets[idx][axis]) for idx in group]
+            centre = float(np.median(values))
+            outliers = [
+                idx for idx in group
+                if abs(float(panel_origin_offsets[idx][axis]) - centre) > threshold
+            ]
+            # Exactly one outlier means the other two or more pages support
+            # the common crop origin. Multiple shifted pages remain ambiguous.
+            if len(outliers) != 1:
+                continue
+            idx = outliers[0]
+            result[key][idx] = {
+                "median_px": centre,
+                "threshold_px": threshold,
+                "value_px": float(panel_origin_offsets[idx][axis]),
+                "members": [int(chosen_cells[item].label) for item in group],
+            }
+    return result
+
+
+def _mini_map_panel_origin_delta(
+    i: int,
+    j: int,
+    direction: str,
+    panel_origin_offsets: Sequence[Tuple[int, int]],
+    chosen_cells: Sequence[SheetBox],
+    crop_origin_outliers: dict,
+) -> Tuple[Tuple[float, float], Optional[dict]]:
+    """Return crop-origin delta, suppressing a detected outlier on the tangent axis.
+
+    For a left/right neighbour pair, only the Y crop-origin shift can corrupt
+    same-row alignment. For an up/down pair, only X can corrupt same-column
+    alignment. The normal-axis crop-origin delta is retained for seam geometry.
+    """
+    source_delta = (
+        float(panel_origin_offsets[j][0] - panel_origin_offsets[i][0]),
+        float(panel_origin_offsets[j][1] - panel_origin_offsets[i][1]),
+    )
+    applied = [source_delta[0], source_delta[1]]
+    ignored_axes = []
+    if direction in {"left", "right"}:
+        for idx in (i, j):
+            info = crop_origin_outliers.get("row_y", {}).get(idx)
+            if info is not None:
+                applied[1] = 0.0
+                ignored_axes.append({
+                    "axis": "y",
+                    "outlier_sheet": int(chosen_cells[idx].label),
+                    "outlier_panel_origin_px": info["value_px"],
+                    "row_median_px": info["median_px"],
+                    "outlier_threshold_px": info["threshold_px"],
+                    "row_members": info["members"],
+                    "reason": "single_panel_crop_origin_outlier_in_three_or_more_sheet_row",
+                })
+                break
+    elif direction in {"up", "down"}:
+        for idx in (i, j):
+            info = crop_origin_outliers.get("column_x", {}).get(idx)
+            if info is not None:
+                applied[0] = 0.0
+                ignored_axes.append({
+                    "axis": "x",
+                    "outlier_sheet": int(chosen_cells[idx].label),
+                    "outlier_panel_origin_px": info["value_px"],
+                    "column_median_px": info["median_px"],
+                    "outlier_threshold_px": info["threshold_px"],
+                    "column_members": info["members"],
+                    "reason": "single_panel_crop_origin_outlier_in_three_or_more_sheet_column",
+                })
+                break
+    if not ignored_axes:
+        return (applied[0], applied[1]), None
+    return (applied[0], applied[1]), {
+        "source_delta_px": [source_delta[0], source_delta[1]],
+        "applied_delta_px": [applied[0], applied[1]],
+        "ignored_axes": ignored_axes,
+    }
+
+
 def _regular_grid_alignment_constraints(
     edges: List[dict],
     chosen_cells: Sequence[SheetBox],
@@ -3151,10 +3290,10 @@ def _regular_grid_alignment_constraints(
         threshold = float(crop_origin_outlier_thresholds[axis])
         outliers = [idx for idx in group
                     if abs(float(panel_origin_offsets[idx][axis]) - centre) > threshold]
-        # Only a single isolated outlier is classified as a detector anomaly.
-        # If several pages share an alternate crop origin, preserve their
-        # relative offset because it may be a real page-template difference.
-        return (set(outliers) if len(outliers) == 1 and len(group) >= 4 else set(), centre, threshold)
+        # In a three-or-more-sheet row/column, the median is supported by
+        # at least two pages. Preserve groups with multiple shifted origins:
+        # they may share a legitimate alternate page template.
+        return (set(outliers) if len(outliers) == 1 and len(group) >= 3 else set(), centre, threshold)
 
     def coordinate_clusters(attr: str, tolerance: float) -> List[List[int]]:
         ordered = sorted(range(len(chosen_cells)), key=lambda idx: (getattr(chosen_cells[idx], attr), idx))
@@ -6041,6 +6180,16 @@ def _estimate_layout(
     origin_offsets = list(panel_origin_offsets or [(0, 0)] * len(panels))
     if len(origin_offsets) != len(panels):
         raise ValueError("Количество начальных координат областей не совпадает с числом фрагментов.")
+    panel_extent_px = (
+        float(median([panel.shape[1] for panel in panels])),
+        float(median([panel.shape[0] for panel in panels])),
+    )
+    crop_origin_outliers = (
+        _find_panel_crop_origin_outliers(
+            chosen_cells, origin_offsets, panel_extent_px=panel_extent_px
+        )
+        if calibrate_scale_from_seams else {"row_y": {}, "column_x": {}}
+    )
     fallback_panels = list(seam_fallback_panels) if seam_fallback_panels is not None else None
     if fallback_panels is not None and len(fallback_panels) != len(panels):
         raise ValueError("Количество резервных изображений краевых линий не совпадает с числом фрагментов.")
@@ -6176,12 +6325,11 @@ def _estimate_layout(
     for i, j, direction in adjacency:
         a, b = chosen_cells[i], chosen_cells[j]
         ca, cb = a.center, b.center
-        # Translate the mini-map prior into the local coordinate systems of
-        # the two cropped page panels. This includes both frame trimming and
-        # different automatic crop origins between pages.
-        panel_origin_delta = (
-            float(origin_offsets[j][0] - origin_offsets[i][0]),
-            float(origin_offsets[j][1] - origin_offsets[i][1]),
+        # Convert the mini-map prior to the local crop coordinate systems.
+        # Page-layout shifts on a single outlier sheet must not become map
+        # displacement along the row/column tangent axis.
+        panel_origin_delta, panel_origin_correction = _mini_map_panel_origin_delta(
+            i, j, direction, origin_offsets, chosen_cells, crop_origin_outliers
         )
         minimap_delta = (
             (cb[0] - ca[0]) * scale_x + panel_origin_delta[0],
@@ -6572,6 +6720,7 @@ def _estimate_layout(
                 "sheet_a": int(a.label), "sheet_b": int(b.label),
                 "neighbor_direction_from_a": direction,
                 "expected_translation_a_to_b": [float(expected_translation[0]), float(expected_translation[1])],
+                "panel_origin_correction": panel_origin_correction,
                 "visual_page_b_minus_page_a": visual_delta,
                 "page_b_minus_page_a": [float(delta[0]), float(delta[1])],
                 "weight": float(max(axis_weights)),
@@ -6858,6 +7007,7 @@ def _estimate_layout(
                 "sheet_a": int(a.label), "sheet_b": int(b.label),
                 "neighbor_direction_from_a": direction,
                 "expected_translation_a_to_b": [float(expected_translation[0]), float(expected_translation[1])],
+                "panel_origin_correction": panel_origin_correction,
                 "visual_page_b_minus_page_a": None,
                 "page_b_minus_page_a": [float(delta[0]), float(delta[1])],
                 "status": status,
