@@ -13,20 +13,20 @@ from stitcher_core import (
     _regular_grid_alignment_constraints,
     _should_apply_regular_grid_alignment,
     _solve_global_positions_isolating_pages,
-    _anchor_crop_origin_outlier_to_grid_edge,
     _apply_cycle_consistent_seam_overrides,
 )
 
 
 class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
-    def test_conflicting_seam_is_overridden_only_when_alternate_cycle_confirms_visual(self):
+    def test_conflicting_seam_is_overridden_when_endpoint_path_confirms_visual(self):
         edges = [
-            # Isolated title sheet 1 has links to the stable network, but those
-            # links must not participate in the cycle check.
+            # Isolated title sheet 1 links to the stable network but must not
+            # influence the cycle check for sheets 23 and 25.
             {"i": 0, "j": 1, "delta": np.array([1200.0, 50.0]),
              "axis_weights": [195.0, 169.0], "weight": 195.0, "detail": {}},
             {"i": 0, "j": 2, "delta": np.array([2400.0, 40.0]),
              "axis_weights": [195.0, 18.0], "weight": 195.0, "detail": {}},
+            # Alternate Y path 23 -> 24 -> 26 -> 25.
             {"i": 1, "j": 2, "delta": np.array([1200.0, -0.8]),
              "axis_weights": [7.0, 7.8], "weight": 7.8, "detail": {}},
             {"i": 2, "j": 3, "delta": np.array([41.0, 1092.0]),
@@ -45,9 +45,12 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
                  "seam_constraint": {"axis_index": 1, "axis": "y", "delta_px": 1064.0,
                                      "applied": True, "applied_as_primary_normal_measurement": True},
              }},
+            # An unrelated stable page has no Y-connection to this path.
+            {"i": 5, "j": 1, "delta": np.array([100.0, 0.0]),
+             "axis_weights": [10.0, 0.0], "weight": 10.0, "detail": {}},
         ]
         overrides = _apply_cycle_consistent_seam_overrides(
-            5, edges, panel_extent_px=(1312.0, 1143.0), isolated_indices=[0]
+            6, edges, panel_extent_px=(1312.0, 1143.0), isolated_indices=[0]
         )
         self.assertEqual(len(overrides), 1)
         self.assertEqual(overrides[0]["sheet_a"], 23)
@@ -57,21 +60,31 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertFalse(edges[5]["detail"]["seam_constraint"]["applied"])
         self.assertIn("independent_network_cycle_consensus", edges[5]["detail"]["applied_sources"])
 
-    def test_first_row_crop_outlier_uses_neighbour_top_edge(self):
-        cells = [
-            SheetBox(23, 23, 80, 67, "1"),
-            SheetBox(102, 23, 80, 67, "2"),
-            SheetBox(180, 23, 80, 67, "3"),
+    def test_isolated_sheet_uses_equal_mean_of_two_neighbour_estimates(self):
+        edges = [
+            # Stable sheet 2 -> sheet 4 fixes the main network.
+            {"i": 1, "j": 2, "delta": [1000.0, 1000.0],
+             "axis_weights": [196.0, 169.0], "weight": 196.0,
+             "detail": {"sheet_a": 2, "sheet_b": 4}},
+            # Link from isolated sheet 1 to sheet 2 estimates (-1200, 4).
+            {"i": 0, "j": 1, "delta": [1200.0, -4.0],
+             "axis_weights": [195.0, 10.0], "weight": 195.0,
+             "detail": {"sheet_a": 1, "sheet_b": 2}},
+            # Link from isolated sheet 1 to sheet 4 estimates (2100, 20).
+            # Its much stronger Y weight must not suppress the sheet-2 estimate.
+            {"i": 0, "j": 2, "delta": [-1100.0, 980.0],
+             "axis_weights": [10.0, 170.0], "weight": 170.0,
+             "detail": {"sheet_a": 1, "sheet_b": 4}},
         ]
-        positions = [(0, 3), (1250, -14), (2484, -10)]
-        adjusted, diagnostic = _anchor_crop_origin_outlier_to_grid_edge(
-            positions, [0, 1, 2], cells, 0,
-            {"row_y": {"members": ["1", "2", "3"]}},
+        result = _solve_global_positions_isolating_pages(3, edges, [0])
+        self.assertIsNotNone(result)
+        positions, diagnostic = result
+        self.assertEqual(positions[0], (450, 12))
+        self.assertEqual(diagnostic["stable_network_size"], 2)
+        self.assertEqual(
+            diagnostic["policy"],
+            "solve stable sheet network first; place crop-origin outlier by equal-weight averaging of independent neighbour estimates without changing stable placements",
         )
-        self.assertEqual(adjusted[0], (0, -14))
-        self.assertEqual(diagnostic["anchor_sheet"], 2)
-        self.assertEqual(diagnostic["axis"], "y")
-        self.assertTrue(diagnostic["applied"])
 
     def test_crop_origin_outlier_does_not_move_the_stable_sheet_network(self):
         edges = [
