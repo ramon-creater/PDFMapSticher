@@ -131,7 +131,8 @@ class ThreeSheetCropOriginOutlierTests(unittest.TestCase):
         self.assertEqual(positions[2][0] - positions[1][0], 1000)
         self.assertEqual(positions[2][1] - positions[1][1], 0)
         self.assertEqual(diagnostic["stable_network_size"], 2)
-        self.assertEqual(diagnostic["isolated_position_px"], positions[0])
+        # Diagnostics are JSON-compatible lists; solver positions are tuples.
+        self.assertEqual(diagnostic["isolated_position_px"], list(positions[0]))
 
     def test_dark_hatched_mode_does_not_apply_exact_grid_alignment(self):
         self.assertFalse(_should_apply_regular_grid_alignment(True, seam_first_mode=True))
