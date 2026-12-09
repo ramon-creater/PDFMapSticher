@@ -955,9 +955,8 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
     staggered topology. It finds similarly-sized outlined rectangles, selects
     the largest locally connected group, orders its cells row by row, and
     identifies the current sheet by a red diagonal/outline mark inside one
-    cell. A strong red marker also makes compact 9-cell grids (including a
-    two-row 5+4 layout) safe to recognise; smaller or weakly marked groups are
-    still rejected.
+    cell. A strong, unique red marker and coherent repeated-cell geometry are
+    required; there is no fixed minimum grid size beyond two cells.
     """
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -996,7 +995,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < 9:
+        if len(raw) < 2:
             continue
 
         # Deduplicate contours within this threshold only. Adjacent cells have
@@ -1032,7 +1031,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < 9:
+        if len(candidates) < 2:
             continue
 
         # Try each candidate as a size prototype. This avoids unrelated plan
@@ -1045,7 +1044,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < 9:
+            if len(similar) < 2:
                 continue
             med_w = float(median([box.w for box in similar]))
             med_h = float(median([box.h for box in similar]))
@@ -1074,7 +1073,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                         if neighbour not in visited:
                             visited.add(neighbour)
                             stack.append(neighbour)
-                if len(component) < 9:
+                if len(component) < 2:
                     continue
                 cw = [box.w for box in component]
                 ch = [box.h for box in component]
@@ -1083,14 +1082,12 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if max(cv_w, cv_h) > 0.18:
                     continue
                 rows, row_counts = _group_minimap_rows(component)
-                if len(rows) < 2:
+                if not rows:
                     continue
-                # A compact 9-cell grid is accepted only when both rows have
-                # at least three cells. This rejects accidental groups of
-                # unrelated red-marked rectangles while allowing the common
-                # 5+4 sheet layout.
-                if len(component) < 14 and min(row_counts) < 3:
-                    continue
+                # Grid size is not a recognition criterion. Two or more
+                # repeated cells are sufficient when their dimensions, row /
+                # column pitch, connected topology and unique active marker
+                # agree. One-row and one-column mini-maps are valid layouts.
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
                 if row_pitch.size and (
@@ -7470,6 +7467,19 @@ def _estimate_layout(
             "измерения по пикселям, линиям стыка и парным засечкам."
         )
 
+    # In regular/manual mini-maps, parallel joins between the same two rows
+    # provide an independent check against a false internal dashed line.
+    # Dark-hatched staggered maps retain their dedicated seam-first cycle policy.
+    if not seam_first_mode:
+        _validate_parallel_vertical_seams(
+            edges, chosen_cells,
+            panel_extent_px=(
+                float(median([panel.shape[1] for panel in panels])),
+                float(median([panel.shape[0] for panel in panels])),
+            ),
+            log=log,
+        )
+
     # Solve each edge-connected mini-map component independently. Do not add
     # synthetic links between disconnected groups: such links create enormous
     # empty canvases and imply a precision that the mini-map does not provide.
@@ -7629,6 +7639,176 @@ def _estimate_layout(
         )
 
     return positions, float(scale_x), float(scale_y), pair_details, warnings
+
+
+def _validate_parallel_vertical_seams(
+    edges: Sequence[dict],
+    chosen_cells: Sequence[SheetBox],
+    panel_extent_px: Tuple[float, float],
+    log: Optional[Callable[[str], None]] = None,
+) -> List[dict]:
+    """Reject an isolated wrong physical seam among equivalent inter-row joins.
+
+    For a regular non-hatched mini-map, vertical neighbours in the same pair of
+    rows should have the same normal-axis page displacement after crop-origin
+    correction. A median/MAD consensus across at least three accepted physical
+    seams exposes a locally detected internal dashed line without weakening the
+    dashed-before-frame rule for otherwise consistent candidates.
+
+    When a physical seam is rejected, a same-axis horizontal-label measurement
+    may replace it only if it independently agrees with the mini-map prior.
+    A reliable full-image translation is the next fallback; otherwise the edge
+    returns to the low-weight mini-map prior and is resolved by the rest of the
+    sheet network.
+    """
+    if len(chosen_cells) < 3 or not edges:
+        return []
+
+    rows, _ = _group_minimap_rows(list(chosen_cells))
+    row_by_cell_id = {
+        id(cell): row_index
+        for row_index, row in enumerate(rows)
+        for cell in row
+    }
+    groups: dict = {}
+    for edge_index, edge in enumerate(edges):
+        detail = edge.get("detail", {})
+        seam = detail.get("seam_constraint")
+        if not isinstance(seam, dict) or not seam.get("applied"):
+            continue
+        if int(seam.get("axis_index", -1)) != 1:
+            continue
+        i, j = int(edge["i"]), int(edge["j"])
+        if not (0 <= i < len(chosen_cells) and 0 <= j < len(chosen_cells)):
+            continue
+        row_i = row_by_cell_id.get(id(chosen_cells[i]))
+        row_j = row_by_cell_id.get(id(chosen_cells[j]))
+        if row_i is None or row_j is None or abs(row_i - row_j) != 1:
+            continue
+        # Normalize every candidate to the upper-row -> lower-row direction.
+        orientation = 1.0 if row_i < row_j else -1.0
+        key = (min(row_i, row_j), max(row_i, row_j))
+        groups.setdefault(key, []).append((
+            edge_index, orientation,
+            orientation * float(seam.get("delta_px", edge["delta"][1])),
+        ))
+
+    rejected = []
+    axis_size = float(panel_extent_px[1])
+    for row_pair, members in groups.items():
+        # Fewer than three independent columns cannot distinguish one bad
+        # physical measurement from a genuine change in row displacement.
+        if len(members) < 3:
+            continue
+        values = np.asarray([item[2] for item in members], dtype=np.float64)
+        centre = float(np.median(values))
+        mad = float(np.median(np.abs(values - centre)))
+        tolerance = max(18.0, 0.01 * axis_size, 4.5 * 1.4826 * mad)
+
+        for edge_index, orientation, normalized_value in members:
+            difference = float(normalized_value - centre)
+            if abs(difference) <= tolerance:
+                continue
+
+            edge = edges[edge_index]
+            detail = edge.get("detail", {})
+            seam = detail["seam_constraint"]
+            prior = -float(detail.get("expected_translation_a_to_b", [0.0, 0.0])[1])
+            strict_prior_tolerance = max(18.0, 0.01 * axis_size, 0.015 * abs(prior))
+            replacement = prior
+            replacement_weight = 0.20
+            replacement_source = "mini_map_network_fallback"
+
+            label_match = detail.get("seam_label_match")
+            if isinstance(label_match, dict):
+                measured_axis = int(label_match.get("measured_axis_index", -1))
+                raw_delta = label_match.get("raw_sift_delta_diagnostic_only")
+                prior_check = label_match.get("mini_map_prior_check") or {}
+                if (measured_axis == 1 and isinstance(raw_delta, (list, tuple))
+                        and len(raw_delta) > 1 and bool(prior_check.get("accepted"))):
+                    candidate = float(raw_delta[1])
+                    if abs(candidate - prior) <= strict_prior_tolerance:
+                        replacement = candidate
+                        confidence = float(label_match.get("confidence", 0.0))
+                        replacement_weight = float(np.clip(
+                            7.0 + 4.0 * confidence, 7.0, 11.0
+                        ))
+                        replacement_source = "horizontal_labels_y"
+                        label_match["applied"] = True
+                        label_match["applied_axes"] = ["y"]
+                        label_match["used_as_boundary_validation_only"] = False
+
+            if replacement_source == "mini_map_network_fallback":
+                visual = detail.get("visual_page_b_minus_page_a")
+                inliers = int(detail.get("inliers", 0))
+                rms = float(detail.get("rms_residual_px", 999.0))
+                if (isinstance(visual, (list, tuple)) and len(visual) > 1
+                        and inliers >= 10 and rms <= 2.5
+                        and abs(float(visual[1]) - prior) <= strict_prior_tolerance):
+                    replacement = float(visual[1])
+                    confidence = float(detail.get("confidence", 0.0))
+                    replacement_weight = max(
+                        0.5, math.sqrt(inliers) * math.sqrt(max(0.05, confidence))
+                    )
+                    replacement_source = "shared_pixel_registration"
+
+            edge_delta = list(np.asarray(edge.get("delta", [0.0, 0.0]), dtype=np.float64))
+            edge_delta[1] = float(replacement)
+            edge["delta"] = edge_delta
+            axis_weights = list(edge.get("axis_weights") or [0.2, 0.2])
+            axis_weights[1] = float(replacement_weight)
+            edge["axis_weights"] = axis_weights
+
+            detail["page_b_minus_page_a"] = list(edge_delta)
+            detail["axis_weights"] = list(axis_weights)
+            detail["weight"] = float(max(axis_weights))
+            sources = detail.setdefault("applied_sources", [])
+            sources[:] = [source for source in sources if source not in {
+                "seam_guide_normal_axis", "horizontal_labels_y"
+            }]
+            if replacement_source not in sources:
+                sources.append(replacement_source)
+
+            seam["applied"] = False
+            seam["applied_as_primary_normal_measurement"] = False
+            seam["rejection_reason"] = (
+                "physical line conflicts with the robust consensus of parallel "
+                "inter-row seams"
+            )
+            seam["parallel_row_consensus"] = {
+                "row_pair": [int(row_pair[0]), int(row_pair[1])],
+                "consensus_delta_upper_to_lower_px": centre,
+                "measured_delta_upper_to_lower_px": normalized_value,
+                "difference_px": difference,
+                "tolerance_px": tolerance,
+                "member_count": len(members),
+                "median_absolute_deviation_px": mad,
+                "replacement_delta_page_b_minus_page_a_px": float(replacement),
+                "replacement_source": replacement_source,
+                "applied": True,
+            }
+            candidate = detail.get("seam_candidate")
+            if isinstance(candidate, dict):
+                candidate["accepted"] = False
+                candidate["rejection_reason"] = seam["rejection_reason"]
+                candidate["parallel_row_consensus"] = seam["parallel_row_consensus"]
+            diagnostic = {
+                "sheet_a": detail.get("sheet_a"),
+                "sheet_b": detail.get("sheet_b"),
+                **seam["parallel_row_consensus"],
+            }
+            detail["parallel_seam_validation"] = diagnostic
+            rejected.append(diagnostic)
+            message = (
+                f"Стык листов {diagnostic['sheet_a']}–{diagnostic['sheet_b']}: "
+                f"физическая линия отклонена по согласованности межрядных стыков "
+                f"(отклонение {abs(difference):.1f} px, допуск {tolerance:.1f} px); "
+                f"использован источник {replacement_source}."
+            )
+            _log(log, message)
+
+    return rejected
+
 
 def _merge_foreground(canvas: np.ndarray, x: int, y: int, panel: np.ndarray) -> None:
     """Overlay linework while treating white page background as transparent."""
