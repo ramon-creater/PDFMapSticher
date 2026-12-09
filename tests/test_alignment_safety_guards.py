@@ -11,6 +11,8 @@ from stitcher_core import (
     _regular_grid_alignment_constraints,
     _seam_label_matches_minimap_prior,
     _validate_parallel_vertical_seams,
+    _remove_fragment_frame_lines,
+    _remove_seam_annotation_band,
     _should_use_full_page_crop_fallback,
 )
 
@@ -200,6 +202,47 @@ class AlignmentSafetyGuardTests(unittest.TestCase):
         )
         self.assertEqual(rejected, [])
         self.assertTrue(all(edge["detail"]["seam_constraint"]["applied"] for edge in edges))
+
+    def test_frame_removal_masks_the_complete_printed_stroke_width(self):
+        image = np.full((600, 800, 3), 255, dtype=np.uint8)
+        cv2.rectangle(image, (35, 35), (765, 565), (0, 0, 0), 3)
+
+        cleaned, diagnostic = _remove_fragment_frame_lines(image)
+
+        self.assertTrue(diagnostic["removed"])
+        self.assertGreaterEqual(len(diagnostic["detected_sides"]), 2)
+        self.assertEqual(
+            diagnostic["mask_strategy"],
+            "complete_adaptive_neutral_stripe_per_side",
+        )
+        self.assertTrue(diagnostic["removed_side_stripe_widths_px"])
+        before_dark = int(np.count_nonzero(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) < 80))
+        after_dark = int(np.count_nonzero(cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY) < 80))
+        self.assertLess(after_dark, before_dark * 0.35)
+
+    def test_short_but_confirmed_dashed_seam_is_still_removed(self):
+        image = np.full((500, 800, 3), 255, dtype=np.uint8)
+        for x in range(20, 780, 40):
+            cv2.line(image, (x, 200), (min(x + 9, 799), 200),
+                     (0, 0, 0), 2, cv2.LINE_8)
+        candidate = {
+            "axis": "y",
+            "coordinate": 200,
+            "score": 0.62,
+            "run_fraction": 0.18,
+            "side": "down",
+            "pair_confirmed": True,
+            "detection_mode": "dashed_guide_inset_from_frame",
+        }
+
+        cleaned, diagnostic = _remove_seam_annotation_band(image, candidate)
+
+        self.assertTrue(diagnostic["removed"])
+        self.assertGreater(diagnostic["removed_line_pixels"], 0)
+        self.assertEqual(diagnostic["run_fraction"], 0.18)
+        before_dark = int(np.count_nonzero(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) < 80))
+        after_dark = int(np.count_nonzero(cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY) < 80))
+        self.assertLess(after_dark, before_dark * 0.60)
 
     def test_axis_specific_label_match_is_rejected_when_it_conflicts_with_grid_prior(self):
         # The report's sheet 6-7 label match measured 1335 px while the
