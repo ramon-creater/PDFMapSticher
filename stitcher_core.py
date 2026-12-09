@@ -1118,9 +1118,14 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 second_density = float(red_densities[int(red_order[1])]) if len(red_order) > 1 else 0.0
                 red_ratio = best_density / max(second_density, 0.002)
                 active_box = ordered[active_index]
-                active_min_count = max(8, int(round(active_box.w * active_box.h * 0.012)))
+                # Some source PDFs print the active red mark as a thin,
+                # anti-aliased outline. Keep the geometry test independent
+                # from marker strength and accept a weaker mark only when it
+                # remains clearly more concentrated in one cell than in the
+                # others.
+                active_min_count = max(6, int(round(active_box.w * active_box.h * 0.006)))
                 if (red_scores[active_index] < active_min_count or
-                        best_density < 0.018 or red_ratio < 2.2):
+                        best_density < 0.008 or red_ratio < 1.35):
                     continue
 
                 # Largest coherent grid wins; regularity and the red-marker
@@ -2152,9 +2157,11 @@ def _auto_detect_red_marked_grid_mapping(
         second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
         ratio = best_density / max(second_density, 0.002)
         _, _, active_w, active_h = mapped_boxes[active_index]
-        minimum_red = max(8, int(round(active_w * active_h * 0.010)))
+        # Thin red frames/diagonals can occupy less than 1.5% of a cell at
+        # thumbnail DPI. The unique-cell contrast remains the key safeguard.
+        minimum_red = max(6, int(round(active_w * active_h * 0.006)))
         if (red_counts[active_index] < minimum_red or
-                best_density < 0.015 or ratio < 2.2):
+                best_density < 0.008 or ratio < 1.35):
             _log(
                 log,
                 f"Страница {page_number}: красная отметка не локализована однозначно "
@@ -4374,11 +4381,32 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
     adjacent = any({a, b} <= set(found) for a, b in (
         {"top", "left"}, {"top", "right"}, {"bottom", "left"}, {"bottom", "right"}
     ))
+
+    # A fragment can be clipped so that only one perimeter edge remains in
+    # the crop. Permit that edge only when it is a faint-neutral rule on white
+    # paper, almost continuous, strongly supported, and very close to the
+    # outer boundary. A lone dark map line is deliberately NOT sufficient.
+    single_faint_boundary = False
+    if len(found) == 1:
+        side = found[0]
+        item = sides[side]
+        dimension = h if side in {"top", "bottom"} else w
+        coordinate = int(item["coordinate"])
+        edge_distance = (
+            coordinate if side in {"top", "left"}
+            else (dimension - 1 - coordinate)
+        )
+        single_faint_boundary = (
+            item.get("source") == "faint_neutral"
+            and float(item["coverage"]) >= 0.92
+            and float(item["support_fraction"]) >= 0.80
+            and edge_distance <= max(4, int(round(dimension * 0.025)))
+        )
     report_coverage = {name: round(item["coverage"], 3) for name, item in sides.items()}
     report_sources = {name: item.get("source") for name, item in sides.items()}
-    if len(found) < 2 or not adjacent:
+    if not ((len(found) >= 2 and adjacent) or single_faint_boundary):
         return result, {
-            "removed": False, "reason": "no_two_coherent_adjacent_frame_sides",
+            "removed": False, "reason": "no_confirmed_frame_geometry",
             "detected_sides": found, "side_coverage": report_coverage,
             "candidate_coordinates": {name: int(item["coordinate"]) for name, item in sides.items()},
             "candidate_sources": report_sources,
@@ -4401,7 +4429,7 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         "side_coverage": report_coverage,
         "candidate_coordinates": {name: int(item["coordinate"]) for name, item in sides.items()},
         "candidate_sources": report_sources,
-        "frame_confidence": "high",
+        "frame_confidence": "high_single_faint_boundary" if single_faint_boundary else "high",
         "removed_pixels": removed,
         "inpaint_radius_px": radius,
         "removed_side_stripe_widths_px": {

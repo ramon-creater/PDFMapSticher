@@ -55,6 +55,28 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         self.assertGreater(result["active_score"], 0.018)
         self.assertGreaterEqual(result["active_score_ratio"], 2.2)
 
+
+    def test_detects_thin_red_mark_with_low_cell_density(self):
+        image = self._small_red_grid_page(active_index=6)
+        initial = _find_red_marked_minimap_grid(image)
+        self.assertIsNotNone(initial)
+        active = initial["cells"][initial["active_index"]]
+        roi = image[active.y:active.y + active.h, active.x:active.x + active.w]
+        mask = _generic_red_mark_mask(roi)
+        roi[mask > 0] = (255, 255, 255)
+        # A short, one-pixel red segment represents a faint/anti-aliased
+        # active marker whose density is below the former 1.8% cutoff.
+        cv2.line(
+            image,
+            (active.x + 8, active.y + 8),
+            (active.x + 30, active.y + 14),
+            (0, 0, 255), 1, cv2.LINE_AA,
+        )
+        result = _find_red_marked_minimap_grid(image)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["active_index"], 6)
+        self.assertLess(result["active_score"], 0.018)
+
     def test_maps_compact_nine_cell_red_grid_across_pages(self):
         target_indices = [2, 6, 8]
         synthetic_images = [
