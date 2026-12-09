@@ -4352,7 +4352,8 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
     for name in found:
         x, y, rw, rh = sides[name]["rect"]
         local = mask[y:y + rh, x:x + rw]
-        local[:] = np.maximum(local, sides[name]["mask"] * 255)
+        stripe_mask = (np.asarray(sides[name]["mask"]) > 0).astype(np.uint8) * 255
+        local[:] = np.maximum(local, stripe_mask)
     removed = int(cv2.countNonZero(mask))
     if removed == 0:
         return result, {"removed": False, "reason": "empty_frame_mask", "detected_sides": found}
