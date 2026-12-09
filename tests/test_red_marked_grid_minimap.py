@@ -34,15 +34,15 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         positions = [(row, col) for row, count in enumerate((5, 4))
                      for col in range(count)]
         for index, (row, col) in enumerate(positions):
-            x = 155 + col * 62
-            y = 420 + row * 62
+            x = 155 + col * 48
+            y = 420 + row * 68
             cells.append((x, y))
-            cv2.rectangle(image, (x, y), (x + 55, y + 55),
+            cv2.rectangle(image, (x, y), (x + 43, y + 63),
                           (0, 0, 0), 2, cv2.LINE_AA)
             if index == active_index:
-                cv2.rectangle(image, (x + 3, y + 3), (x + 52, y + 52),
+                cv2.rectangle(image, (x + 3, y + 3), (x + 40, y + 60),
                               (0, 0, 255), 2, cv2.LINE_AA)
-                cv2.line(image, (x + 8, y + 8), (x + 48, y + 48),
+                cv2.line(image, (x + 8, y + 8), (x + 35, y + 55),
                          (0, 0, 255), 2, cv2.LINE_AA)
         return image
 
