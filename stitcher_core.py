@@ -4126,6 +4126,40 @@ def _axis_centerline_mask(
     }
 
 
+def _is_confirmed_seam_cleanup_pair(seam_pair: Optional[dict]) -> Tuple[bool, str]:
+    """Decide whether a paired seam may be erased independently of placement.
+
+    Alignment acceptance and cleanup acceptance are different decisions. A
+    strong dashed guide can be correctly identified on both adjacent sheets
+    while its measured translation is rejected by the mini-map or global seam
+    network. Such a line is still safe to erase because the operation uses its
+    local pixel coordinate and never changes page placement.
+    """
+    if not isinstance(seam_pair, dict):
+        return False, "no_paired_seam_candidate"
+    if bool(seam_pair.get("accepted")):
+        return True, "alignment_validated_pair"
+
+    first = seam_pair.get("candidate_a")
+    second = seam_pair.get("candidate_b")
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False, "missing_candidate_on_one_page"
+
+    dashed_mode = "dashed_guide_inset_from_frame"
+    both_dashed = (
+        first.get("detection_mode") == dashed_mode
+        and second.get("detection_mode") == dashed_mode
+    )
+    min_score = min(float(first.get("score", 0.0)), float(second.get("score", 0.0)))
+    min_run = min(
+        float(first.get("run_fraction", 0.0)),
+        float(second.get("run_fraction", 0.0)),
+    )
+    if both_dashed and min_score >= 0.55 and min_run >= 0.40:
+        return True, "strong_paired_dashed_cleanup_only"
+    return False, "rejected_pair_does_not_meet_cleanup_only_thresholds"
+
+
 def _remove_seam_annotation_band(
     panel: np.ndarray,
     candidate: Optional[dict],
@@ -4245,6 +4279,8 @@ def _remove_seam_annotation_band(
         "removed": True, "axis": axis,
         "line_orientation": "horizontal" if axis == "y" else "vertical",
         "side": candidate.get("side"), "coordinate": coordinate,
+        "cleanup_confirmation_reason": candidate.get("cleanup_confirmation_reason", "alignment_validated_pair"),
+        "alignment_seam_pair_accepted": bool(candidate.get("alignment_seam_pair_accepted", True)),
         "band": [lo, hi], "half_band_px": half_band_px,
         "label_search_pad_px": label_pad, "score": score,
         "run_fraction": run_fraction, "removed_pixels": removed_pixels,
@@ -8309,12 +8345,12 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             for pair in pairwise_matches:
                 seam_pair = pair.get("seam_candidate") or {}
                 direction = pair.get("neighbor_direction_from_a")
-                # Cleanup is deliberately stricter than registration: a line
-                # is removable only when the seam detector confirmed matching
-                # candidates on BOTH neighbouring pages and validated their
-                # offset against the mini-map.  Never synthesize a text-only
-                # edge candidate from topology alone.
-                if not seam_pair.get("accepted"):
+                # A line can be safe to erase even when its translation is
+                # rejected by the mini-map / global seam network. In that case
+                # require strong dashed evidence on BOTH pages. This cleanup-only
+                # path never contributes an alignment constraint.
+                cleanup_allowed, cleanup_reason = _is_confirmed_seam_cleanup_pair(seam_pair)
+                if not cleanup_allowed:
                     continue
                 candidate_a = seam_pair.get("candidate_a")
                 candidate_b = seam_pair.get("candidate_b")
@@ -8328,6 +8364,8 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                             and float(candidate.get("score", 0.0)) >= 0.30):
                         confirmed_candidate = dict(candidate)
                         confirmed_candidate["pair_confirmed"] = True
+                        confirmed_candidate["cleanup_confirmation_reason"] = cleanup_reason
+                        confirmed_candidate["alignment_seam_pair_accepted"] = bool(seam_pair.get("accepted"))
                         candidates_by_page[page_idx].append(confirmed_candidate)
 
             for page_idx, candidates in candidates_by_page.items():
