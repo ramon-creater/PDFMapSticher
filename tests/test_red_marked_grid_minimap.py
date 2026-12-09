@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import fitz
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -25,6 +26,64 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         cls.full_sample_pdf = ROOT / "examples" / "1432-ПП-165-185.pdf"
         with fitz.open(cls.sample_pdf) as source:
             cls.sample_page = load_page_image(source[0], dpi=96)
+
+    @staticmethod
+    def _small_red_grid_page(active_index):
+        image = np.full((1100, 800, 3), 255, dtype=np.uint8)
+        cells = []
+        positions = [(row, col) for row, count in enumerate((5, 4))
+                     for col in range(count)]
+        for index, (row, col) in enumerate(positions):
+            x = 155 + col * 70
+            y = 420 + row * 70
+            cells.append((x, y))
+            cv2.rectangle(image, (x, y), (x + 63, y + 63),
+                          (0, 0, 0), 2, cv2.LINE_AA)
+            if index == active_index:
+                cv2.rectangle(image, (x + 3, y + 3), (x + 60, y + 60),
+                              (0, 0, 255), 2, cv2.LINE_AA)
+                cv2.line(image, (x + 8, y + 8), (x + 55, y + 55),
+                         (0, 0, 255), 2, cv2.LINE_AA)
+        return image
+
+    def test_detects_compact_nine_cell_red_grid_with_two_rows(self):
+        image = self._small_red_grid_page(active_index=6)
+        result = _find_red_marked_minimap_grid(image)
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result["cells"]), 9)
+        self.assertEqual(result["row_counts"], [5, 4])
+        self.assertEqual(result["active_index"], 6)
+        self.assertGreater(result["active_score"], 0.018)
+        self.assertGreaterEqual(result["active_score_ratio"], 2.2)
+
+    def test_maps_compact_nine_cell_red_grid_across_pages(self):
+        target_indices = [2, 6, 8]
+        synthetic_images = [
+            self._small_red_grid_page(active_index=index)
+            for index in target_indices
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            synthetic_pdf = Path(temp_dir) / "synthetic_nine_sheet_minimap.pdf"
+            document = fitz.open()
+            try:
+                for image in synthetic_images:
+                    ok, encoded = cv2.imencode(".png", image)
+                    self.assertTrue(ok)
+                    page = document.new_page(width=800 * 72 / 96, height=1100 * 72 / 96)
+                    page.insert_image(page.rect, stream=encoded.tobytes())
+                document.save(synthetic_pdf)
+            finally:
+                document.close()
+
+            result = auto_detect_minimap_mapping(str(synthetic_pdf), 1, 3, dpi=96)
+
+        self.assertEqual(result["method"], "red_marked_rectangular_grid")
+        self.assertEqual(result["minimap_cell_count"], 9)
+        self.assertEqual(result["grid_row_counts"], [5, 4])
+        self.assertEqual(result["active_cell_indices"], target_indices)
+        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3])
+        self.assertEqual([cell[4] for cell in result["sheet_cells"]], list(range(1, 10)))
+        self.assertEqual(len(result["page_minimap_rects"]), 3)
 
     def test_detects_21_cells_and_current_diagonal_red_mark(self):
         # The supplied file contains only sheet 1 of a 21-sheet drawing.  It is
