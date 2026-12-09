@@ -6,6 +6,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from stitcher_core import (
+    SheetBox,
+    _enforce_regular_grid_alignment,
+    _regular_grid_alignment_constraints,
     _seam_label_matches_minimap_prior,
     _should_use_full_page_crop_fallback,
 )
@@ -36,6 +39,72 @@ class AlignmentSafetyGuardTests(unittest.TestCase):
     def test_all_missing_local_detections_already_use_full_pages(self):
         local = [(0, 0, 1653, 2339, False) for _ in range(9)]
         self.assertFalse(_should_use_full_page_crop_fallback(None, local))
+
+    def test_reported_five_plus_four_grid_produces_eleven_alignment_constraints(self):
+        # Cell geometry transcribed from the 66-74 stitching report:
+        # five sheets in the upper row and four in the lower row.
+        cells = [
+            SheetBox(32, 20, 87, 137, "1"),
+            SheetBox(120, 20, 89, 136, "2"),
+            SheetBox(209, 21, 90, 136, "3"),
+            SheetBox(299, 21, 90, 136, "4"),
+            SheetBox(389, 20, 88, 137, "5"),
+            SheetBox(32, 157, 88, 135, "6"),
+            SheetBox(119, 157, 90, 136, "7"),
+            SheetBox(209, 157, 90, 137, "8"),
+            SheetBox(299, 157, 88, 136, "9"),
+        ]
+        neighbour_pairs = [
+            (0, 1), (0, 5), (1, 2), (1, 6), (2, 3), (2, 7),
+            (3, 4), (3, 8), (5, 6), (6, 7), (7, 8),
+        ]
+        edges = []
+        for i, j in neighbour_pairs:
+            detail = {
+                "page_b_minus_page_a": [0.0, 0.0],
+                "axis_weights": [0.2, 0.2],
+                "weight": 0.2,
+                "applied_sources": [],
+            }
+            edges.append({
+                "i": i, "j": j, "delta": [0.0, 0.0],
+                "axis_weights": [0.2, 0.2], "detail": detail,
+            })
+
+        constraints = _regular_grid_alignment_constraints(
+            edges, cells, [(0, 0)] * 9,
+            panel_extent_px=(1597.0, 2254.0),
+        )
+        self.assertEqual(len(constraints), 11)
+        self.assertEqual(sum(item["axis"] == "y" for item in constraints), 7)
+        self.assertEqual(sum(item["axis"] == "x" for item in constraints), 4)
+        self.assertTrue(all(item["delta_px"] == 0.0 for item in constraints))
+
+        # Even deliberately displaced placements are projected back to the
+        # two horizontal rows and four shared vertical columns.
+        positions = [
+            (0, 0), (806, -86), (1701, 281), (2555, 138), (3542, 72),
+            (-529, 2235), (805, 2233), (1560, 2187), (2555, 2182),
+        ]
+        projection_constraints = [
+            {
+                "i": next(i for i, cell in enumerate(cells) if int(cell.label) == item["sheet_a"]),
+                "j": next(i for i, cell in enumerate(cells) if int(cell.label) == item["sheet_b"]),
+                "axis_index": 0 if item["axis"] == "x" else 1,
+                "delta_px": item["delta_px"],
+                "sheet_a": item["sheet_a"],
+                "sheet_b": item["sheet_b"],
+            }
+            for item in constraints
+        ]
+        projected, diagnostics = _enforce_regular_grid_alignment(
+            positions, projection_constraints
+        )
+        self.assertTrue(all(item["applied"] for item in diagnostics))
+        self.assertEqual(len({projected[i][1] for i in range(5)}), 1)
+        self.assertEqual(len({projected[i][1] for i in range(5, 9)}), 1)
+        for upper, lower in zip(range(4), range(5, 9)):
+            self.assertEqual(projected[upper][0], projected[lower][0])
 
     def test_axis_specific_label_match_is_rejected_when_it_conflicts_with_grid_prior(self):
         # The report's sheet 6-7 label match measured 1335 px while the
