@@ -10,6 +10,7 @@ from stitcher_core import (
     _enforce_regular_grid_alignment,
     _regular_grid_alignment_constraints,
     _seam_label_matches_minimap_prior,
+    _validate_parallel_vertical_seams,
     _should_use_full_page_crop_fallback,
 )
 
@@ -105,6 +106,100 @@ class AlignmentSafetyGuardTests(unittest.TestCase):
         self.assertEqual(len({projected[i][1] for i in range(5, 9)}), 1)
         for upper, lower in zip(range(4), range(5, 9)):
             self.assertEqual(projected[upper][0], projected[lower][0])
+
+    def test_parallel_inter_row_seams_reject_an_isolated_wrong_dashed_line(self):
+        cells = [
+            SheetBox(32, 20, 87, 137, "1"),
+            SheetBox(120, 20, 89, 136, "2"),
+            SheetBox(209, 21, 90, 136, "3"),
+            SheetBox(299, 21, 90, 136, "4"),
+            SheetBox(389, 20, 88, 137, "5"),
+            SheetBox(32, 157, 88, 135, "6"),
+            SheetBox(119, 157, 90, 136, "7"),
+            SheetBox(209, 157, 90, 137, "8"),
+            SheetBox(299, 157, 88, 136, "9"),
+        ]
+
+        def edge(i, j, measured_delta, with_label=False):
+            detail = {
+                "sheet_a": i + 1,
+                "sheet_b": j + 1,
+                "expected_translation_a_to_b": [0.0, -2051.0],
+                "page_b_minus_page_a": [0.0, measured_delta],
+                "axis_weights": [0.2, 132.0],
+                "applied_sources": ["seam_guide_normal_axis"],
+                "seam_constraint": {
+                    "axis_index": 1,
+                    "delta_px": measured_delta,
+                    "applied": True,
+                },
+                "seam_candidate": {"accepted": True},
+            }
+            if with_label:
+                detail["seam_label_match"] = {
+                    "measured_axis_index": 1,
+                    "raw_sift_delta_diagnostic_only": [0.0, 2049.25],
+                    "confidence": 0.8,
+                    "mini_map_prior_check": {"accepted": True},
+                    "applied": False,
+                }
+            return {
+                "i": i,
+                "j": j,
+                "delta": [0.0, measured_delta],
+                "axis_weights": [0.2, 132.0],
+                "detail": detail,
+            }
+
+        edges = [
+            edge(0, 5, 2050.0),
+            edge(1, 6, 2052.0),
+            edge(3, 8, 2122.0, with_label=True),
+        ]
+        rejected = _validate_parallel_vertical_seams(
+            edges, cells, panel_extent_px=(1597.0, 2254.0)
+        )
+
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual((rejected[0]["sheet_a"], rejected[0]["sheet_b"]), (4, 9))
+        self.assertAlmostEqual(rejected[0]["consensus_delta_upper_to_lower_px"], 2052.0)
+        self.assertAlmostEqual(rejected[0]["measured_delta_upper_to_lower_px"], 2122.0)
+        self.assertEqual(rejected[0]["replacement_source"], "horizontal_labels_y")
+        self.assertFalse(edges[2]["detail"]["seam_constraint"]["applied"])
+        self.assertAlmostEqual(edges[2]["delta"][1], 2049.25)
+        self.assertAlmostEqual(edges[2]["axis_weights"][1], 10.2)
+        self.assertTrue(edges[0]["detail"]["seam_constraint"]["applied"])
+        self.assertTrue(edges[1]["detail"]["seam_constraint"]["applied"])
+
+    def test_parallel_inter_row_check_does_not_reject_two_measurements_without_consensus(self):
+        cells = [
+            SheetBox(32, 20, 87, 137, "1"),
+            SheetBox(120, 20, 89, 136, "2"),
+            SheetBox(32, 157, 88, 135, "3"),
+            SheetBox(119, 157, 90, 136, "4"),
+        ]
+        edges = []
+        for i, j, value in ((0, 2, 2050.0), (1, 3, 2122.0)):
+            edges.append({
+                "i": i,
+                "j": j,
+                "delta": [0.0, value],
+                "axis_weights": [0.2, 100.0],
+                "detail": {
+                    "seam_constraint": {
+                        "axis_index": 1,
+                        "delta_px": value,
+                        "applied": True,
+                    },
+                    "expected_translation_a_to_b": [0.0, -2051.0],
+                },
+            })
+
+        rejected = _validate_parallel_vertical_seams(
+            edges, cells, panel_extent_px=(1597.0, 2254.0)
+        )
+        self.assertEqual(rejected, [])
+        self.assertTrue(all(edge["detail"]["seam_constraint"]["applied"] for edge in edges))
 
     def test_axis_specific_label_match_is_rejected_when_it_conflicts_with_grid_prior(self):
         # The report's sheet 6-7 label match measured 1335 px while the
