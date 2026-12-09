@@ -2014,6 +2014,7 @@ def _auto_detect_red_marked_grid_mapping(
     start_page: int,
     dpi: int,
     log: Optional[Callable[[str], None]] = None,
+    rendered_dpi: Optional[int] = None,
 ) -> Optional[dict]:
     """Map pages to cells by matching the clearest reference grid and red marks.
 
@@ -2080,7 +2081,11 @@ def _auto_detect_red_marked_grid_mapping(
     if template.size == 0:
         return None
 
-    probe_dpi = min(120, max(96, int(dpi)))
+    probe_dpi = (
+        int(rendered_dpi)
+        if rendered_dpi is not None
+        else min(120, max(96, int(dpi)))
+    )
     selected_indices: List[int] = []
     page_rects: List[Tuple[int, int, int, int]] = []
     template_scores: List[float] = []
@@ -2858,7 +2863,7 @@ def _auto_detect_minimap_mapping_uncached(
             ]
         red_marked_grid_result = _auto_detect_red_marked_grid_mapping(
             high_resolution_images, start_page=start_page,
-            dpi=dpi, log=log
+            dpi=dpi, log=log, rendered_dpi=retry_probe_dpi
         )
         if red_marked_grid_result is not None:
             red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
