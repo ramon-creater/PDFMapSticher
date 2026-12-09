@@ -84,7 +84,7 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         self.assertEqual(len(result["page_minimap_rects"]), 3)
 
     def test_recognizes_small_grids_without_a_fixed_nine_cell_minimum(self):
-        for row_counts in ((2,), (2, 2), (3, 2), (4, 2)):
+        for row_counts in ((2,), (2, 2), (3, 2), (4, 2), (4, 4)):
             with self.subTest(row_counts=row_counts):
                 total = sum(row_counts)
                 result = _find_red_marked_minimap_grid(
