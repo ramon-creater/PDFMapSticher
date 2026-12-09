@@ -28,15 +28,13 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
             cls.sample_page = load_page_image(source[0], dpi=96)
 
     @staticmethod
-    def _small_red_grid_page(active_index):
+    def _small_red_grid_page(active_index, row_counts=(5, 4)):
         image = np.full((1100, 800, 3), 255, dtype=np.uint8)
-        cells = []
-        positions = [(row, col) for row, count in enumerate((5, 4))
+        positions = [(row, col) for row, count in enumerate(row_counts)
                      for col in range(count)]
         for index, (row, col) in enumerate(positions):
             x = 155 + col * 48
             y = 420 + row * 68
-            cells.append((x, y))
             cv2.rectangle(image, (x, y), (x + 43, y + 63),
                           (0, 0, 0), 2, cv2.LINE_AA)
             if index == active_index:
@@ -84,6 +82,46 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         self.assertEqual(result["page_sheet_numbers"], [1, 2, 3])
         self.assertEqual([cell[4] for cell in result["sheet_cells"]], list(range(1, 10)))
         self.assertEqual(len(result["page_minimap_rects"]), 3)
+
+    def test_recognizes_small_grids_without_a_fixed_nine_cell_minimum(self):
+        for row_counts in ((2,), (2, 2), (3, 2), (4, 2)):
+            with self.subTest(row_counts=row_counts):
+                total = sum(row_counts)
+                result = _find_red_marked_minimap_grid(
+                    self._small_red_grid_page(active_index=total - 1,
+                                              row_counts=row_counts)
+                )
+                self.assertIsNotNone(result)
+                self.assertEqual(len(result["cells"]), total)
+                self.assertEqual(result["row_counts"], list(row_counts))
+                self.assertEqual(result["active_index"], total - 1)
+                self.assertGreaterEqual(result["active_score_ratio"], 2.2)
+
+    def test_maps_two_cell_minimap_across_two_pages(self):
+        synthetic_images = [
+            self._small_red_grid_page(active_index=index, row_counts=(2,))
+            for index in (0, 1)
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            synthetic_pdf = Path(temp_dir) / "synthetic_two_sheet_minimap.pdf"
+            document = fitz.open()
+            try:
+                for image in synthetic_images:
+                    ok, encoded = cv2.imencode(".png", image)
+                    self.assertTrue(ok)
+                    page = document.new_page(width=800 * 72 / 96, height=1100 * 72 / 96)
+                    page.insert_image(page.rect, stream=encoded.tobytes())
+                document.save(synthetic_pdf)
+            finally:
+                document.close()
+
+            result = auto_detect_minimap_mapping(str(synthetic_pdf), 1, 2, dpi=96)
+
+        self.assertEqual(result["method"], "red_marked_rectangular_grid")
+        self.assertEqual(result["minimap_cell_count"], 2)
+        self.assertEqual(result["grid_row_counts"], [2])
+        self.assertEqual(result["active_cell_indices"], [0, 1])
+        self.assertEqual(result["page_sheet_numbers"], [1, 2])
 
     def test_detects_21_cells_and_current_diagonal_red_mark(self):
         # The supplied file contains only sheet 1 of a 21-sheet drawing.  It is
