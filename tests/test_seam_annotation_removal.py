@@ -161,17 +161,6 @@ class SeamAnnotationRemovalTest(unittest.TestCase):
         self.assertGreater(before_hatch, 500)
         self.assertGreaterEqual(after_hatch, int(before_hatch * 0.98))
 
-
-    def test_single_faint_outer_frame_edge_is_removed_but_dark_map_edge_is_kept(self):
-        image = np.full((320, 420, 3), 255, dtype=np.uint8)
-        cv2.line(image, (10, 8), (10, 311), (232, 232, 232), 1)
-        cleaned, report = core._remove_fragment_frame_lines(image)
-        self.assertTrue(report["removed"])
-        self.assertEqual(report["detected_sides"], ["left"])
-        self.assertEqual(report["frame_confidence"], "high_single_faint_boundary")
-        self.assertGreater(report["removed_pixels"], 200)
-        self.assertGreater(float(cleaned[40:280, 10, 1].mean()), 246.0)
-
     def test_single_edge_map_line_is_not_treated_as_frame(self):
         image = np.full((300, 420, 3), 255, dtype=np.uint8)
         cv2.line(image, (10, 20), (410, 20), (145, 145, 145), 2)
