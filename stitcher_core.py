@@ -2057,7 +2057,10 @@ def _auto_detect_red_marked_grid_mapping(
     )
 
     rx, ry, rw, rh = map(int, reference["rect"])
-    ref_image = _ensure_bgr_u8(images[0])
+    # The rectangle belongs to the selected reference page, which may not be
+    # page 1. Using images[0] here mixes coordinate systems and can crop an
+    # unrelated region when a later page supplied the best template.
+    ref_image = _ensure_bgr_u8(images[reference_page_index])
     if (rw < 40 or rh < 40 or rx < 0 or ry < 0 or
             rx + rw > ref_image.shape[1] or ry + rh > ref_image.shape[0]):
         _log(log, "Эталонная область мини-схемы выходит за границы страницы.")
@@ -2183,25 +2186,29 @@ def _auto_detect_red_marked_grid_mapping(
     rx0, ry0, _, _ = map(int, reference["rect"])
     scale_out = float(dpi) / float(probe_dpi)
     scaled_cells = []
+    first_page_template_scale = float(template_scales[0])
     for cell_index, box in enumerate(reference_cells):
         sheet_id = cell_to_sheet.get(cell_index)
         if sheet_id is None:
             sheet_id = next(remaining_sheet_ids)
         scaled_cells.append((
-            int(round((box.x - rx0) * scale_out)),
-            int(round((box.y - ry0) * scale_out)),
-            max(8, int(round(box.w * scale_out))),
-            max(8, int(round(box.h * scale_out))),
+            int(round((box.x - rx0) * first_page_template_scale * scale_out)),
+            int(round((box.y - ry0) * first_page_template_scale * scale_out)),
+            max(8, int(round(box.w * first_page_template_scale * scale_out))),
+            max(8, int(round(box.h * first_page_template_scale * scale_out))),
             int(sheet_id),
         ))
     # Sorting by logical sheet ID makes the returned cell table deterministic.
     scaled_cells.sort(key=lambda item: item[4])
 
-    scaled_rect = tuple(int(round(value * scale_out)) for value in reference["rect"])
     scaled_page_rects = [
         tuple(int(round(value * scale_out)) for value in rect)
         for rect in page_rects
     ]
+    # assemble_pdf uses mini_rect as the coordinate origin for sheet_cells on
+    # the first selected page. The canonical template may come from any page,
+    # but page_minimap_rects[0] is the correct first-page origin.
+    scaled_rect = scaled_page_rects[0]
     page_sheet_numbers = list(range(1, len(images) + 1))
     _log(
         log,
@@ -2832,6 +2839,30 @@ def _auto_detect_minimap_mapping_uncached(
     )
     if red_marked_grid_result is not None:
         return red_marked_grid_result
+
+    # A 96-120 DPI probe can be too coarse for thin cell frames or a narrow red
+    # marker. Retry the red-grid path at a higher render resolution before
+    # abandoning automatic recognition. The result is rescaled back to the
+    # requested processing DPI by the mapping routine.
+    retry_probe_dpi = min(240, max(180, int(dpi)))
+    if retry_probe_dpi > probe_dpi:
+        _log(
+            log,
+            f"Красная мини-схема не распознана при {probe_dpi} DPI; "
+            f"повторная проверка при {retry_probe_dpi} DPI."
+        )
+        with fitz.open(pdf_path) as retry_doc:
+            high_resolution_images = [
+                load_page_image(retry_doc[page_number - 1], dpi=retry_probe_dpi)
+                for page_number in range(start_page, end_page + 1)
+            ]
+        red_marked_grid_result = _auto_detect_red_marked_grid_mapping(
+            high_resolution_images, start_page=start_page,
+            dpi=dpi, log=log
+        )
+        if red_marked_grid_result is not None:
+            red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
+            return red_marked_grid_result
 
     # Preserve the established specialised detector for the 13-cell red-frame
     # layout.  It also handles index diagrams that move around the page.
