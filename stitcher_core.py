@@ -1118,14 +1118,9 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 second_density = float(red_densities[int(red_order[1])]) if len(red_order) > 1 else 0.0
                 red_ratio = best_density / max(second_density, 0.002)
                 active_box = ordered[active_index]
-                # Some source PDFs print the active red mark as a thin,
-                # anti-aliased outline. Keep the geometry test independent
-                # from marker strength and accept a weaker mark only when it
-                # remains clearly more concentrated in one cell than in the
-                # others.
-                active_min_count = max(6, int(round(active_box.w * active_box.h * 0.006)))
+                active_min_count = max(8, int(round(active_box.w * active_box.h * 0.012)))
                 if (red_scores[active_index] < active_min_count or
-                        best_density < 0.008 or red_ratio < 1.35):
+                        best_density < 0.018 or red_ratio < 2.2):
                     continue
 
                 # Largest coherent grid wins; regularity and the red-marker
@@ -1181,19 +1176,13 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
 
 
 
-def _find_dark_hatched_minimap_component(
-    page_bgr: np.ndarray,
-    expected_cell_count: int,
-) -> Optional[dict]:
+def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]:
     """Find a large staggered group of equal-sized mini-map cells.
 
     This is deliberately independent of page location and marker colour.  It
     returns geometry only; the current cell is identified later from the
     change in neutral-dark hatch density across the selected pages.
     """
-    if expected_cell_count < 2:
-        return None
-    minimum_candidate_cells = max(2, expected_cell_count - max(1, int(math.ceil(expected_cell_count * 0.15))))
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
@@ -1228,7 +1217,7 @@ def _find_dark_hatched_minimap_component(
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < minimum_candidate_cells:
+        if len(raw) < 14:
             continue
 
         # Collapse nested/near-identical contours produced by the same frame.
@@ -1263,7 +1252,7 @@ def _find_dark_hatched_minimap_component(
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < minimum_candidate_cells:
+        if len(candidates) < 14:
             continue
 
         threshold_best = None
@@ -1275,7 +1264,7 @@ def _find_dark_hatched_minimap_component(
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < minimum_candidate_cells:
+            if len(similar) < 14:
                 continue
 
             med_w = float(median([box.w for box in similar]))
@@ -1308,7 +1297,7 @@ def _find_dark_hatched_minimap_component(
                             visited.add(neighbour)
                             stack.append(neighbour)
 
-                if not (minimum_candidate_cells <= len(component) <= expected_cell_count):
+                if len(component) < 14:
                     continue
                 cv_w = float(np.std([box.w for box in component]) /
                              max(np.mean([box.w for box in component]), 1.0))
@@ -1318,7 +1307,7 @@ def _find_dark_hatched_minimap_component(
                     continue
 
                 rows, row_counts = _group_minimap_rows(component)
-                if not rows:
+                if len(rows) < 3:
                     continue
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
@@ -1416,7 +1405,7 @@ def _fit_staggered_26_dark_grid(
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    component = detected_component or _find_dark_hatched_minimap_component(image, expected_cell_count=26)
+    component = detected_component or _find_dark_hatched_minimap_component(image)
     if not isinstance(component, dict) or len(component.get("cells", [])) < 18:
         return None
     detected = list(component["cells"])
@@ -1705,11 +1694,8 @@ def _auto_detect_dark_hatched_grid_mapping(
 
     page_components: List[Optional[dict]] = []
     for offset, image in enumerate(images):
-        component = _find_dark_hatched_minimap_component(image, expected_cell_count=len(images))
-        fitted_26 = (
-            _fit_staggered_26_dark_grid(image, component)
-            if len(images) == 26 else None
-        )
+        component = _find_dark_hatched_minimap_component(image)
+        fitted_26 = _fit_staggered_26_dark_grid(image, component)
         if fitted_26 is not None:
             component = fitted_26
             _log(
@@ -1788,12 +1774,8 @@ def _auto_detect_dark_hatched_grid_mapping(
         ))
         support_counts.append(distinct_pages)
 
-    if len(merged_cells) != expected_cell_count:
-        _log(
-            log,
-            f"Межстраничное объединение мини-схемы дало {len(merged_cells)} ячеек, "
-            f"но для выбранного диапазона из {expected_cell_count} страниц требуется ровно {expected_cell_count}."
-        )
+    if len(merged_cells) < 14 or len(merged_cells) > 32:
+        _log(log, f"Межстраничное объединение мини-схемы дало {len(merged_cells)} устойчивых ячеек; для этого распознавателя требуется 14–32.")
         return None
 
     merged_cells.sort(key=lambda box: (box.center[1], box.center[0]))
@@ -1839,13 +1821,20 @@ def _auto_detect_dark_hatched_grid_mapping(
     is_26_grid = all(
         isinstance(component, dict) and component.get("pattern_key") == "staggered_26_v1"
         for _, component in usable
-    ) and expected_cell_count == 26 and len(merged_cells) == expected_cell_count
-    # The selected range defines the expected grid cardinality. Hatch density
-    # is only a page-to-cell marker; it must never add or discard cells.
-    valid_indices = list(range(len(merged_cells)))
-    cells = list(merged_cells)
-    if len(cells) != expected_cell_count:
-        _log(log, f"Распознано {len(cells)} ячеек при диапазоне из {expected_cell_count} страниц; требуется точное совпадение.")
+    ) and len(merged_cells) == 26
+    if is_26_grid:
+        # This topology has exactly 26 numbered positions and no empty slots.
+        # Retain low-ink cells even when a short selected range does not include
+        # the page on which their hatch becomes active.
+        valid_indices = list(range(len(merged_cells)))
+    else:
+        valid_indices = [
+            index for index, (baseline, activity) in enumerate(zip(cell_baselines, cell_activity))
+            if float(baseline) >= 0.050 or float(activity) >= 0.15
+        ]
+    cells = [merged_cells[index] for index in valid_indices]
+    if len(cells) < len(images) or len(cells) < 14:
+        _log(log, f"После исключения пустых позиций осталось {len(cells)} ячеек для {len(images)} страниц.")
         return None
 
     rows, row_counts = _group_minimap_rows(cells)
@@ -2004,7 +1993,7 @@ def _select_red_marked_minimap_reference(
     choices = []
     for page_index, image in enumerate(images):
         candidate = _find_red_marked_minimap_grid(image)
-        if candidate is None or len(candidate.get("cells", [])) != int(minimum_cell_count):
+        if candidate is None or len(candidate.get("cells", [])) < int(minimum_cell_count):
             continue
         cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
         quality = (
@@ -2059,8 +2048,8 @@ def _auto_detect_red_marked_grid_mapping(
     reference_page_index, reference = selected_reference
     reference_cells = list(reference["cells"])
     reference_rows = list(reference["row_counts"])
-    if len(reference_cells) != len(images):
-        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в выбранном диапазоне {len(images)} страниц; требуется точное совпадение.")
+    if len(reference_cells) < len(images):
+        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в диапазоне {len(images)} страниц.")
         return None
     _log(
         log,
@@ -2163,11 +2152,9 @@ def _auto_detect_red_marked_grid_mapping(
         second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
         ratio = best_density / max(second_density, 0.002)
         _, _, active_w, active_h = mapped_boxes[active_index]
-        # Thin red frames/diagonals can occupy less than 1.5% of a cell at
-        # thumbnail DPI. The unique-cell contrast remains the key safeguard.
-        minimum_red = max(6, int(round(active_w * active_h * 0.006)))
+        minimum_red = max(8, int(round(active_w * active_h * 0.010)))
         if (red_counts[active_index] < minimum_red or
-                best_density < 0.008 or ratio < 1.35):
+                best_density < 0.015 or ratio < 2.2):
             _log(
                 log,
                 f"Страница {page_number}: красная отметка не локализована однозначно "
@@ -2826,17 +2813,12 @@ def _auto_detect_minimap_mapping_uncached(
         # Recognition is useful even though a single fragment cannot produce a
         # complete stitched map; the GUI now allows this diagnostic workflow.
         if count == 1:
-            single_page = _auto_detect_single_page_26_mapping(
+            single_page_26 = _auto_detect_single_page_26_mapping(
                 reference_image, dpi=dpi, log=log
             )
-            if (single_page is not None
-                    and int(single_page.get("minimap_cell_count", 0)) == 1
-                    and len(single_page.get("sheet_cells", [])) == 1):
-                return single_page
-            raise ValueError(
-                "Для выбранной одной страницы мини-схема должна содержать ровно одну ячейку. "
-                "Выберите диапазон, соответствующий полному числу ячеек мини-схемы."
-            )
+            if single_page_26 is not None:
+                return single_page_26
+            raise ValueError("Одностраничный режим распознавания поддерживается для подтверждённой 26-листовой мини-схемы. Для других типов выберите диапазон минимум из двух страниц.")
 
         # Fast path for the exact 26-cell staggered pattern: render the full
         # first page once, then only its normalized mini-map rectangle on later
@@ -2887,19 +2869,13 @@ def _auto_detect_minimap_mapping_uncached(
             red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
             return red_marked_grid_result
 
-    # The legacy recognizer encodes a fixed 12-cell grid plus a detached
-    # first-sheet cell (13 total). Use it only for an exact 13-page selection.
-    if count == 13:
-        red_outline_result = _auto_detect_red_outline_mapping(
-            images, start_page=start_page, dpi=dpi, log=log
-        )
-        if red_outline_result is not None:
-            if int(red_outline_result.get("minimap_cell_count", 0)) != count:
-                raise ValueError(
-                    f"Распознаватель красной рамки вернул {red_outline_result.get('minimap_cell_count')} ячеек "
-                    f"для диапазона из {count} страниц."
-                )
-            return red_outline_result
+    # Preserve the established specialised detector for the 13-cell red-frame
+    # layout.  It also handles index diagrams that move around the page.
+    red_outline_result = _auto_detect_red_outline_mapping(
+        images, start_page=start_page, dpi=dpi, log=log
+    )
+    if red_outline_result is not None:
+        return red_outline_result
 
     # Dark/black hatched thumbnails use cross-page cell consensus.  This path
     # is location-independent and intentionally runs before fixed ROI search.
@@ -2933,7 +2909,7 @@ def _auto_detect_minimap_mapping_uncached(
         # the complete minimap template, then identify the active cell for each
         # selected page. Reject only when there are fewer cells than pages or
         # an implausibly large number of candidate rectangles.
-        if len(boxes) != count:
+        if len(boxes) < count or len(boxes) > 32:
             continue
 
         widths = np.asarray([b.w for b in boxes], dtype=np.float64)
@@ -3042,7 +3018,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 6
+_MINIMAP_CACHE_SCHEMA = 5
 
 
 def _minimap_cache_root() -> Path:
@@ -4398,32 +4374,11 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
     adjacent = any({a, b} <= set(found) for a, b in (
         {"top", "left"}, {"top", "right"}, {"bottom", "left"}, {"bottom", "right"}
     ))
-
-    # A fragment can be clipped so that only one perimeter edge remains in
-    # the crop. Permit that edge only when it is a faint-neutral rule on white
-    # paper, almost continuous, strongly supported, and very close to the
-    # outer boundary. A lone dark map line is deliberately NOT sufficient.
-    single_faint_boundary = False
-    if len(found) == 1:
-        side = found[0]
-        item = sides[side]
-        dimension = h if side in {"top", "bottom"} else w
-        coordinate = int(item["coordinate"])
-        edge_distance = (
-            coordinate if side in {"top", "left"}
-            else (dimension - 1 - coordinate)
-        )
-        single_faint_boundary = (
-            item.get("source") == "faint_neutral"
-            and float(item["coverage"]) >= 0.92
-            and float(item["support_fraction"]) >= 0.80
-            and edge_distance <= max(4, int(round(dimension * 0.025)))
-        )
     report_coverage = {name: round(item["coverage"], 3) for name, item in sides.items()}
     report_sources = {name: item.get("source") for name, item in sides.items()}
-    if not ((len(found) >= 2 and adjacent) or single_faint_boundary):
+    if len(found) < 2 or not adjacent:
         return result, {
-            "removed": False, "reason": "no_confirmed_frame_geometry",
+            "removed": False, "reason": "no_two_coherent_adjacent_frame_sides",
             "detected_sides": found, "side_coverage": report_coverage,
             "candidate_coordinates": {name: int(item["coordinate"]) for name, item in sides.items()},
             "candidate_sources": report_sources,
@@ -4446,7 +4401,7 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         "side_coverage": report_coverage,
         "candidate_coordinates": {name: int(item["coordinate"]) for name, item in sides.items()},
         "candidate_sources": report_sources,
-        "frame_confidence": "high_single_faint_boundary" if single_faint_boundary else "high",
+        "frame_confidence": "high",
         "removed_pixels": removed,
         "inpaint_radius_px": radius,
         "removed_side_stripe_widths_px": {

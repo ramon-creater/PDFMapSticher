@@ -30,19 +30,12 @@ class DarkHatchedMinimapTests(unittest.TestCase):
         self.assertGreater(result["confidence"]["minimum_active_cell_score"], 0.12)
         self.assertGreater(result["confidence"]["minimum_active_cell_ratio"], 1.60)
 
-    def test_partial_range_keeps_range_relative_ids_and_actual_grid_positions(self):
-        result = auto_detect_minimap_mapping(str(self.pdf), 2, 5, dpi=120)
-
-        self.assertEqual(result["method"], "dark_hatched_staggered_grid")
-        self.assertEqual(result["minimap_cell_count"], 17)
-        self.assertEqual(result["grid_row_counts"], [6, 5, 4, 2])
-        self.assertEqual(result["active_cell_indices"], [1, 2, 3, 4])
-        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3, 4])
-        self.assertEqual([cell[4] for cell in result["sheet_cells"]], list(range(1, 18)))
-        self.assertEqual(len(set(result["active_cell_indices"])), 4)
+    def test_partial_range_is_rejected_when_grid_has_seventeen_cells(self):
+        with self.assertRaisesRegex(ValueError, "ровно"):
+            auto_detect_minimap_mapping(str(self.pdf), 2, 5, dpi=120)
 
     def test_detected_mapping_is_accepted_by_the_assembler(self):
-        result = auto_detect_minimap_mapping(str(self.pdf), 1, 2, dpi=96)
+        result = auto_detect_minimap_mapping(str(self.pdf), 1, 17, dpi=96)
 
         with tempfile.TemporaryDirectory() as output_dir:
             assembled = assemble_pdf(

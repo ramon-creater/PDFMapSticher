@@ -56,7 +56,7 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         self.assertGreaterEqual(result["active_score_ratio"], 2.2)
 
     def test_maps_compact_nine_cell_red_grid_across_pages(self):
-        target_indices = [2, 6, 8]
+        target_indices = list(range(9))
         synthetic_images = [
             self._small_red_grid_page(active_index=index)
             for index in target_indices
@@ -74,15 +74,15 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
             finally:
                 document.close()
 
-            result = auto_detect_minimap_mapping(str(synthetic_pdf), 1, 3, dpi=96)
+            result = auto_detect_minimap_mapping(str(synthetic_pdf), 1, 9, dpi=96)
 
         self.assertEqual(result["method"], "red_marked_rectangular_grid")
         self.assertEqual(result["minimap_cell_count"], 9)
         self.assertEqual(result["grid_row_counts"], [5, 4])
         self.assertEqual(result["active_cell_indices"], target_indices)
-        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3])
+        self.assertEqual(result["page_sheet_numbers"], list(range(1, 10)))
         self.assertEqual([cell[4] for cell in result["sheet_cells"]], list(range(1, 10)))
-        self.assertEqual(len(result["page_minimap_rects"]), 3)
+        self.assertEqual(len(result["page_minimap_rects"]), 9)
 
     def test_recognizes_small_grids_without_a_fixed_nine_cell_minimum(self):
         for row_counts in ((2,), (2, 2), (3, 2), (4, 2), (4, 4)):
@@ -128,13 +128,16 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         blank = np.full((1100, 800, 3), 255, dtype=np.uint8)
         later_page = self._small_red_grid_page(active_index=5)
         selected = _select_red_marked_minimap_reference(
-            [blank, later_page], minimum_cell_count=2
+            [blank, later_page], minimum_cell_count=9
         )
         self.assertIsNotNone(selected)
         page_index, reference = selected
         self.assertEqual(page_index, 1)
         self.assertEqual(len(reference["cells"]), 9)
         self.assertEqual(reference["active_index"], 5)
+        self.assertIsNone(_select_red_marked_minimap_reference(
+            [blank, later_page], minimum_cell_count=2
+        ))
 
     def test_detects_21_cells_and_current_diagonal_red_mark(self):
         # The supplied file contains only sheet 1 of a 21-sheet drawing.  It is
@@ -150,99 +153,25 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
             self.assertGreater(result["active_score"], 0.10)
             self.assertGreater(result["active_score_ratio"], 5.0)
 
-    def test_maps_pages_by_the_red_mark_position(self):
-        # Build a small synthetic multi-page PDF from the one supplied page.
-        # Keep the cell grid, move the red active-cell frame/diagonal to model
-        # pages whose selected sheets are at different grid coordinates.
+    def test_rejects_red_grid_larger_than_selected_range(self):
         base = self.sample_page.copy()
         reference = _find_red_marked_minimap_grid(base)
         self.assertIsNotNone(reference)
-        source_active = reference["cells"][reference["active_index"]]
-        target_indices = [3, 4, 5]
-        synthetic_images = []
-
-        for target_index in target_indices:
-            image = base.copy()
-            red_mask = _generic_red_mark_mask(image)
-            source_roi = image[
-                source_active.y:source_active.y + source_active.h,
-                source_active.x:source_active.x + source_active.w,
-            ]
-            source_mask = red_mask[
-                source_active.y:source_active.y + source_active.h,
-                source_active.x:source_active.x + source_active.w,
-            ]
-            source_roi[source_mask > 0] = (255, 255, 255)
-            cv2.rectangle(
-                image,
-                (source_active.x, source_active.y),
-                (source_active.x + source_active.w - 1,
-                 source_active.y + source_active.h - 1),
-                (0, 0, 0), 1, cv2.LINE_AA,
-            )
-
-            target = reference["cells"][target_index]
-            cv2.rectangle(
-                image,
-                (target.x, target.y),
-                (target.x + target.w - 1, target.y + target.h - 1),
-                (0, 0, 255), 2, cv2.LINE_AA,
-            )
-            cv2.line(
-                image,
-                (target.x + 6, target.y + 6),
-                (target.x + target.w - 6, target.y + target.h - 6),
-                (0, 0, 255), 2, cv2.LINE_AA,
-            )
-            synthetic_images.append(image)
-
+        self.assertEqual(len(reference["cells"]), 21)
         with tempfile.TemporaryDirectory() as temp_dir:
-            synthetic_pdf = Path(temp_dir) / "synthetic_21_sheet_minimap.pdf"
+            synthetic_pdf = Path(temp_dir) / "synthetic_partial_21_sheet_minimap.pdf"
             document = fitz.open()
             try:
-                for image in synthetic_images:
-                    ok, encoded = cv2.imencode(".png", image)
+                for _ in range(3):
+                    ok, encoded = cv2.imencode(".png", base)
                     self.assertTrue(ok)
-                    page = document.new_page(width=595, height=841)
+                    page = document.new_page(width=800 * 72 / 96, height=1100 * 72 / 96)
                     page.insert_image(page.rect, stream=encoded.tobytes())
                 document.save(synthetic_pdf)
             finally:
                 document.close()
-
-            result = auto_detect_minimap_mapping(
-                str(synthetic_pdf), 1, 3, dpi=96
-            )
-            assembled = assemble_pdf(
-                str(synthetic_pdf), 1, 3, result["mini_rect"], temp_dir,
-                dpi=96, crop_rect=None,
-                sheet_cells=result["sheet_cells"],
-                page_sheet_numbers=result["page_sheet_numbers"],
-                crop_reference_page=None,
-                remove_seam_lines=False,
-                minimap_method=result["method"],
-                page_minimap_rects=result["page_minimap_rects"],
-            )
-            assembly_files_exist = all(
-                Path(path).is_file()
-                for path in assembled.output_paths + assembled.debug_paths
-            )
-
-        self.assertEqual(result["method"], "red_marked_rectangular_grid")
-        self.assertEqual(result["minimap_cell_count"], 21)
-        self.assertEqual(result["grid_row_counts"], [1, 2, 2, 4, 5, 5, 2])
-        self.assertEqual(result["active_cell_indices"], target_indices)
-        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3])
-        self.assertEqual([cell[4] for cell in result["sheet_cells"]], list(range(1, 22)))
-        mapped = {cell[4]: cell for cell in result["sheet_cells"]}
-        rx, ry, _, _ = result["mini_rect"]
-        for page_id, target_index in enumerate(target_indices, start=1):
-            expected = reference["cells"][target_index]
-            actual = mapped[page_id]
-            self.assertAlmostEqual(actual[0], expected.x - reference["rect"][0], delta=1)
-            self.assertAlmostEqual(actual[1], expected.y - reference["rect"][1], delta=1)
-        self.assertEqual(len(result["page_minimap_rects"]), 3)
-        self.assertTrue(assembled.output_paths)
-        self.assertTrue(assembly_files_exist)
+            with self.assertRaisesRegex(ValueError, "ровно"):
+                auto_detect_minimap_mapping(str(synthetic_pdf), 1, 3, dpi=96)
 
     def test_real_21_page_range_uses_reference_template_on_every_page(self):
         # This is the actual 21-page excerpt (the original large PDF pages
