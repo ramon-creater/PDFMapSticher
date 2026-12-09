@@ -3806,12 +3806,12 @@ def _validate_seam_pair(
         reasons.append(f"weak boundary evidence (min score {score:.3f} < {score_threshold:.3f})")
     if run_fraction < minimum_run:
         reasons.append(f"short/discontinuous boundary support (min run {run_fraction:.3f} < {minimum_run:.3f})")
-    # For the dark-hatched 17-sheet topology, the staggered mini-map has a
-    # non-metric row spacing: its vertical cell offsets can differ materially
-    # from the real printed fragment boundary.  A strong paired dashed guide
-    # must therefore be allowed to overrule that broad prior.  Keep the old
-    # sanity gate for every other minimap mode and for weak/partial candidates
-    # (e.g. the misleading short guide on the 10-15 bridge).
+    # A strong paired dashed guide can be more accurate than the approximate
+    # mini-map prior, even on a regular/manual grid. Allow that candidate through
+    # only when both sides have strong, continuous support. The caller must then
+    # compare parallel joins / alternate graph paths before solving; isolated
+    # disagreements are rejected by those network-level checks. Weak or partial
+    # candidates still have to pass the ordinary mini-map sanity gate.
     strong_prior_override = bool(
         allow_strong_prior_disagreement and dashed_pair
         and score >= 0.50 and run_fraction >= 0.40
@@ -6844,7 +6844,11 @@ def _estimate_layout(
         axis_size = line_panels[i].shape[1] if direction in {"left", "right"} else line_panels[i].shape[0]
         seam_constraint, seam_rejection_reason = _validate_seam_pair(
             seam_a, seam_b, minimap_delta, axis_size,
-            allow_strong_prior_disagreement=seam_first_mode,
+            # Strong paired dashed guides may be admitted even when the broad
+            # mini-map prior is exceeded. The completed neighbour network then
+            # checks parallel inter-row seams and rejects isolated false guides
+            # before the global solve. This also applies to regular/manual grids.
+            allow_strong_prior_disagreement=bool(calibrate_scale_from_seams),
         )
         seam_candidate = None
         if seam_a is not None or seam_b is not None:
