@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from stitcher_core import (
     _find_red_marked_minimap_grid,
+    _select_red_marked_minimap_reference,
     _generic_red_mark_mask,
     auto_detect_minimap_mapping,
     assemble_pdf,
@@ -122,6 +123,18 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
         self.assertEqual(result["grid_row_counts"], [2])
         self.assertEqual(result["active_cell_indices"], [0, 1])
         self.assertEqual(result["page_sheet_numbers"], [1, 2])
+
+    def test_selects_later_page_when_it_has_the_clearest_reference_grid(self):
+        blank = np.full((1100, 800, 3), 255, dtype=np.uint8)
+        later_page = self._small_red_grid_page(active_index=5)
+        selected = _select_red_marked_minimap_reference(
+            [blank, later_page], minimum_cell_count=2
+        )
+        self.assertIsNotNone(selected)
+        page_index, reference = selected
+        self.assertEqual(page_index, 1)
+        self.assertEqual(len(reference["cells"]), 9)
+        self.assertEqual(reference["active_index"], 5)
 
     def test_detects_21_cells_and_current_diagonal_red_mark(self):
         # The supplied file contains only sheet 1 of a 21-sheet drawing.  It is
