@@ -4147,6 +4147,14 @@ def _remove_seam_annotation_band(
         line_mask, guide_details = _axis_centerline_mask(
             band, axis, local_coordinate, search_radius, dark_threshold=220
         )
+        # Extend only across the physical stroke width, not along its length.
+        # The detected centreline can be thinner than the printed 2-4 px rule.
+        width_kernel = (3, 1) if axis == "x" else (1, 3)
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, width_kernel),
+            iterations=1,
+        )
 
     max_channel = band.max(axis=2).astype(np.int16)
     min_channel = band.min(axis=2).astype(np.int16)
@@ -4241,9 +4249,11 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_x = int(details["selected_local_coordinate"])
-        # Keep every selected pixel of the detected stripe. Reducing this to
-        # line_mask[:, local_x:local_x + 1] retained only one centre column and
-        # left the outer strokes of 2-4 px frames visible.
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)),
+            iterations=1,
+        )
         coverage = float(np.any(line_mask > 0, axis=1).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
@@ -4265,6 +4275,11 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_y = int(details["selected_local_coordinate"])
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)),
+            iterations=1,
+        )
         coverage = float(np.any(line_mask > 0, axis=0).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
@@ -8269,8 +8284,7 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                     (int(pair["j"]), side_b, candidate_b),
                 ):
                     if (candidate and candidate.get("axis") in {"x", "y"}
-                            and float(candidate.get("score", 0.0)) >= 0.30
-                            and float(candidate.get("run_fraction", 0.0)) >= 0.25):
+                            and float(candidate.get("score", 0.0)) >= 0.30):
                         confirmed_candidate = dict(candidate)
                         confirmed_candidate["pair_confirmed"] = True
                         candidates_by_page[page_idx].append(confirmed_candidate)
