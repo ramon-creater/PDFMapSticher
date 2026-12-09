@@ -1308,7 +1308,7 @@ def _find_dark_hatched_minimap_component(
                             visited.add(neighbour)
                             stack.append(neighbour)
 
-                if len(component) < minimum_candidate_cells:
+                if not (minimum_candidate_cells <= len(component) <= expected_cell_count):
                     continue
                 cv_w = float(np.std([box.w for box in component]) /
                              max(np.mean([box.w for box in component]), 1.0))
@@ -1416,7 +1416,7 @@ def _fit_staggered_26_dark_grid(
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    component = detected_component or _find_dark_hatched_minimap_component(image)
+    component = detected_component or _find_dark_hatched_minimap_component(image, expected_cell_count=26)
     if not isinstance(component, dict) or len(component.get("cells", [])) < 18:
         return None
     detected = list(component["cells"])
@@ -2826,12 +2826,17 @@ def _auto_detect_minimap_mapping_uncached(
         # Recognition is useful even though a single fragment cannot produce a
         # complete stitched map; the GUI now allows this diagnostic workflow.
         if count == 1:
-            single_page_26 = _auto_detect_single_page_26_mapping(
+            single_page = _auto_detect_single_page_26_mapping(
                 reference_image, dpi=dpi, log=log
             )
-            if single_page_26 is not None:
-                return single_page_26
-            raise ValueError("Одностраничный режим распознавания поддерживается для подтверждённой 26-листовой мини-схемы. Для других типов выберите диапазон минимум из двух страниц.")
+            if (single_page is not None
+                    and int(single_page.get("minimap_cell_count", 0)) == 1
+                    and len(single_page.get("sheet_cells", [])) == 1):
+                return single_page
+            raise ValueError(
+                "Для выбранной одной страницы мини-схема должна содержать ровно одну ячейку. "
+                "Выберите диапазон, соответствующий полному числу ячеек мини-схемы."
+            )
 
         # Fast path for the exact 26-cell staggered pattern: render the full
         # first page once, then only its normalized mini-map rectangle on later
