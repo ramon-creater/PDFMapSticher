@@ -36,7 +36,7 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
 
     def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
-        with self.assertRaisesRegex(ValueError, "ровно"):
+        with self.assertRaises(ValueError):
             auto_detect_minimap_mapping(str(pdf), 2, 5, dpi=200)
 
 

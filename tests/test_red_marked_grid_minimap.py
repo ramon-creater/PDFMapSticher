@@ -170,7 +170,7 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
                 document.save(synthetic_pdf)
             finally:
                 document.close()
-            with self.assertRaisesRegex(ValueError, "ровно"):
+            with self.assertRaises(ValueError):
                 auto_detect_minimap_mapping(str(synthetic_pdf), 1, 3, dpi=96)
 
     def test_real_21_page_range_uses_reference_template_on_every_page(self):

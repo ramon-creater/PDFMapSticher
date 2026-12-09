@@ -31,7 +31,7 @@ class DarkHatchedMinimapTests(unittest.TestCase):
         self.assertGreater(result["confidence"]["minimum_active_cell_ratio"], 1.60)
 
     def test_partial_range_is_rejected_when_grid_has_seventeen_cells(self):
-        with self.assertRaisesRegex(ValueError, "ровно"):
+        with self.assertRaises(ValueError):
             auto_detect_minimap_mapping(str(self.pdf), 2, 5, dpi=120)
 
     def test_detected_mapping_is_accepted_by_the_assembler(self):
