@@ -2003,16 +2003,42 @@ def _auto_detect_red_marked_grid_mapping(
     if len(images) < 2:
         return None
 
-    reference = _find_red_marked_minimap_grid(images[0])
-    if reference is None:
-        _log(log, f"Страница {start_page}: не удалось определить эталонную сетку ячеек с красной отметкой.")
+    # Do not assume that the first PDF page is the cleanest mini-map source.
+    # A title/legend block or map geometry can interrupt its cell contours;
+    # another page in the selected range may show the same grid more clearly.
+    reference_options = []
+    for page_index, image in enumerate(images):
+        candidate = _find_red_marked_minimap_grid(image)
+        if candidate is None or len(candidate["cells"]) < len(images):
+            continue
+        cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
+        quality = (
+            len(candidate["cells"]) * 100.0
+            + min(float(candidate.get("active_score_ratio", 0.0)), 20.0) * 2.0
+            + float(candidate.get("active_score", 0.0)) * 10.0
+            - 20.0 * (float(cv_w) + float(cv_h))
+        )
+        reference_options.append((quality, page_index, candidate))
+
+    if not reference_options:
+        _log(
+            log,
+            f"Страницы {start_page}–{start_page + len(images) - 1}: "
+            "не удалось определить устойчивую сетку с красной отметкой ни на одной странице."
+        )
         return None
 
+    _, reference_page_index, reference = max(reference_options, key=lambda item: item[0])
     reference_cells = list(reference["cells"])
     reference_rows = list(reference["row_counts"])
     if len(reference_cells) < len(images):
         _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в диапазоне {len(images)} страниц.")
         return None
+    _log(
+        log,
+        f"Эталон мини-схемы выбран со страницы {start_page + reference_page_index}; "
+        f"найдено {len(reference_cells)} ячеек, строк: {len(reference_rows)}."
+    )
 
     rx, ry, rw, rh = map(int, reference["rect"])
     ref_image = _ensure_bgr_u8(images[0])
@@ -2173,6 +2199,8 @@ def _auto_detect_red_marked_grid_mapping(
         "sheet_cells": scaled_cells,
         "page_sheet_numbers": page_sheet_numbers,
         "minimap_cell_count": len(reference_cells),
+        "reference_page_number": int(start_page + reference_page_index),
+        "reference_grid_quality": float(reference_options[[item[1] for item in reference_options].index(reference_page_index)][0]),
         "active_cell_indices": selected_indices,
         "probe_dpi": probe_dpi,
         "template_match_scores": [round(value, 4) for value in template_scores],
@@ -4064,8 +4092,14 @@ def _remove_seam_annotation_band(
     if not candidate.get("pair_confirmed", False):
         return result, {"removed": False, "reason": "seam_not_confirmed_on_both_pages"}
     text_only = bool(candidate.get("text_only", False))
-    if not text_only and (score < 0.30 or run_fraction < 0.25):
-        return result, {"removed": False, "reason": "weak_or_discontinuous_candidate",
+    # pair_confirmed is set only after _validate_seam_pair has accepted BOTH
+    # page-side candidates using the boundary-type-specific support thresholds
+    # (0.15 for dashed+dashed, 0.22 for mixed dashed/frame, 0.58 for solid).
+    # Do not impose a second generic 0.25 run threshold here: it silently kept
+    # accepted short dashed guides, including the sheet-3 left edge in the
+    # 66-74 test, in the final raster.
+    if not text_only and score < 0.30:
+        return result, {"removed": False, "reason": "weak_boundary_score",
                         "score": score, "run_fraction": run_fraction}
 
     h, w = result.shape[:2]
@@ -4186,13 +4220,16 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_x = int(details["selected_local_coordinate"])
-        stripe = line_mask[:, local_x:local_x + 1]
-        coverage = float(np.any(stripe > 0, axis=1).mean())
+        # Keep every selected pixel of the detected stripe. Reducing this to
+        # line_mask[:, local_x:local_x + 1] retained only one centre column and
+        # left the outer strokes of 2-4 px frames visible.
+        coverage = float(np.any(line_mask > 0, axis=1).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
-            "coverage": coverage, "mask": stripe.copy(),
-            "rect": (x0 + local_x, 0, 1, h),
+            "coverage": coverage, "mask": line_mask.copy(),
+            "rect": (x0, 0, x1 - x0, h),
             "coordinate": x0 + local_x,
+            "stripe_width_px": int(details.get("stripe_width_px", 1)),
             "support_fraction": support,
             "source": details.get("selected_source", "unknown"),
         }
@@ -4207,13 +4244,13 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_y = int(details["selected_local_coordinate"])
-        stripe = line_mask[local_y:local_y + 1, :]
-        coverage = float(np.any(stripe > 0, axis=0).mean())
+        coverage = float(np.any(line_mask > 0, axis=0).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
-            "coverage": coverage, "mask": stripe.copy(),
-            "rect": (0, y0 + local_y, w, 1),
+            "coverage": coverage, "mask": line_mask.copy(),
+            "rect": (0, y0, w, y1 - y0),
             "coordinate": y0 + local_y,
+            "stripe_width_px": int(details.get("stripe_width_px", 1)),
             "support_fraction": support,
             "source": details.get("selected_source", "unknown"),
         }
@@ -4258,7 +4295,11 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         "frame_confidence": "high",
         "removed_pixels": removed,
         "inpaint_radius_px": radius,
-        "mask_strategy": "single_adaptive_neutral_line_per_side",
+        "removed_side_stripe_widths_px": {
+            name: int(item.get("stripe_width_px", 1)) for name, item in sides.items()
+            if name in found
+        },
+        "mask_strategy": "complete_adaptive_neutral_stripe_per_side",
     }
 
 
@@ -7981,6 +8022,13 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 common_auto_diagnostics["fallback_policy"] = "all_pages_local_detection"
             else:
                 common_auto_diagnostics["fallback_policy"] = "all_pages_full_page_no_local_detection"
+                # A detector's coarse fallback rectangle is not a confirmed
+                # common viewport. Keep every page in its original full-page
+                # coordinate frame instead of accepting page-specific trims.
+                local_auto_detections = [
+                    (0, 0, int(img.shape[1]), int(img.shape[0]), False)
+                    for img in images
+                ]
 
         for idx, (n, img) in enumerate(zip(page_numbers, images)):
             if crop_rect is not None:
@@ -8042,9 +8090,22 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             # The trimmed copy is still used for pixel registration and output.
             raw_panel = img[y0:y1, x0:x1].copy()
             seam_panels.append(raw_panel)
-            panel, trim = _trim_edge_frame_lines(
-                raw_panel.copy(), max_scan=max(14, int(min(raw_panel.shape[:2]) * 0.06))
+            uniform_full_page_fallback = (
+                crop_rect is None and common_auto_diagnostics.get("fallback_policy") in {
+                    "full_page_all_due_to_partial_detection_without_consensus",
+                    "all_pages_full_page_no_local_detection",
+                }
             )
+            if uniform_full_page_fallback:
+                # The full page is the common coordinate frame. Trimming
+                # page-specific border rules here creates artificial X/Y crop
+                # offsets (e.g. the sheet-3 +94/+85 px shift in the 66-74 test).
+                # Frame/seam removal is a separate, optional cleanup pass.
+                panel, trim = raw_panel.copy(), (0, 0, 0, 0)
+            else:
+                panel, trim = _trim_edge_frame_lines(
+                    raw_panel.copy(), max_scan=max(14, int(min(raw_panel.shape[:2]) * 0.06))
+                )
             trim_left, trim_top, trim_right, trim_bottom = trim
             panel_trim_offsets.append((int(trim_left), int(trim_top)))
             x0 += trim_left
