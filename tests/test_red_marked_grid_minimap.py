@@ -211,28 +211,13 @@ class RedMarkedRectangularGridTests(unittest.TestCase):
                 actual[1], expected.y - reference["rect"][1], delta=1
             )
 
-    def test_partial_range_maps_pages_to_their_marked_cells(self):
-        result = auto_detect_minimap_mapping(
-            str(self.full_sample_pdf), 2, 5, dpi=96
-        )
-        expected_active_indices = [4, 6, 7, 8]
-        self.assertEqual(result["active_cell_indices"], expected_active_indices)
-        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3, 4])
-        mapped = {cell[4]: cell for cell in result["sheet_cells"]}
-        with fitz.open(self.full_sample_pdf) as source:
-            reference = _find_red_marked_minimap_grid(
-                load_page_image(source[1], dpi=96)
+    def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
+        # The selected range contains four pages, while the printed minimap
+        # contains 21 cells. The recognizer must not silently renumber a subset.
+        with self.assertRaises(ValueError):
+            auto_detect_minimap_mapping(
+                str(self.full_sample_pdf), 2, 5, dpi=96
             )
-        for page_id, cell_index in enumerate(expected_active_indices, start=1):
-            expected = reference["cells"][cell_index]
-            actual = mapped[page_id]
-            self.assertAlmostEqual(
-                actual[0], expected.x - reference["rect"][0], delta=1
-            )
-            self.assertAlmostEqual(
-                actual[1], expected.y - reference["rect"][1], delta=1
-            )
-
 
 
 if __name__ == "__main__":
