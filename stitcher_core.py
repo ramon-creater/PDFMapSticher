@@ -1980,15 +1980,44 @@ def _auto_detect_dark_hatched_grid_mapping(
         "mapping_strategy": "cross_page_grid_consensus_and_dark_hatch_global_assignment" if global_assignment else "cross_page_grid_consensus_and_dark_hatch",
     }
 
+def _select_red_marked_minimap_reference(
+    images: Sequence[np.ndarray],
+    minimum_cell_count: int,
+) -> Optional[Tuple[int, dict]]:
+    """Choose the clearest usable red-marked grid from any selected page.
+
+    The first page may have partially obscured cell borders or a title block
+    intersecting the mini-map. A later page can provide a cleaner template.
+    Printed cell digits are not used; the grid geometry and red active mark are.
+    """
+    choices = []
+    for page_index, image in enumerate(images):
+        candidate = _find_red_marked_minimap_grid(image)
+        if candidate is None or len(candidate.get("cells", [])) < int(minimum_cell_count):
+            continue
+        cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
+        quality = (
+            len(candidate["cells"]) * 100.0
+            + min(float(candidate.get("active_score_ratio", 0.0)), 20.0) * 2.0
+            + float(candidate.get("active_score", 0.0)) * 10.0
+            - 20.0 * (float(cv_w) + float(cv_h))
+        )
+        choices.append((float(quality), int(page_index), candidate))
+    if not choices:
+        return None
+    _, page_index, candidate = max(choices, key=lambda item: item[0])
+    return page_index, candidate
+
+
 def _auto_detect_red_marked_grid_mapping(
     images: Sequence[np.ndarray],
     start_page: int,
     dpi: int,
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[dict]:
-    """Map pages to cells by matching one reference grid and reading red marks.
+    """Map pages to cells by matching the clearest reference grid and red marks.
 
-    The first selected page supplies the cell geometry and row-major cell order.
+    The page with the highest-confidence usable grid supplies cell geometry and row-major order.
     Later pages are *not* required to yield 21 independent contour detections:
     the reference grid is located as a whole by template matching, then red
     pixels are measured only inside its predicted cell boxes.  This avoids
@@ -2004,23 +2033,10 @@ def _auto_detect_red_marked_grid_mapping(
         return None
 
     # Do not assume that the first PDF page is the cleanest mini-map source.
-    # A title/legend block or map geometry can interrupt its cell contours;
-    # another page in the selected range may show the same grid more clearly.
-    reference_options = []
-    for page_index, image in enumerate(images):
-        candidate = _find_red_marked_minimap_grid(image)
-        if candidate is None or len(candidate["cells"]) < len(images):
-            continue
-        cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
-        quality = (
-            len(candidate["cells"]) * 100.0
-            + min(float(candidate.get("active_score_ratio", 0.0)), 20.0) * 2.0
-            + float(candidate.get("active_score", 0.0)) * 10.0
-            - 20.0 * (float(cv_w) + float(cv_h))
-        )
-        reference_options.append((quality, page_index, candidate))
-
-    if not reference_options:
+    selected_reference = _select_red_marked_minimap_reference(
+        images, minimum_cell_count=len(images)
+    )
+    if selected_reference is None:
         _log(
             log,
             f"Страницы {start_page}–{start_page + len(images) - 1}: "
@@ -2028,7 +2044,7 @@ def _auto_detect_red_marked_grid_mapping(
         )
         return None
 
-    _, reference_page_index, reference = max(reference_options, key=lambda item: item[0])
+    reference_page_index, reference = selected_reference
     reference_cells = list(reference["cells"])
     reference_rows = list(reference["row_counts"])
     if len(reference_cells) < len(images):
@@ -2200,7 +2216,12 @@ def _auto_detect_red_marked_grid_mapping(
         "page_sheet_numbers": page_sheet_numbers,
         "minimap_cell_count": len(reference_cells),
         "reference_page_number": int(start_page + reference_page_index),
-        "reference_grid_quality": float(reference_options[[item[1] for item in reference_options].index(reference_page_index)][0]),
+        "reference_grid_quality": float(
+            len(reference_cells) * 100.0
+            + min(float(reference.get("active_score_ratio", 0.0)), 20.0) * 2.0
+            + float(reference.get("active_score", 0.0)) * 10.0
+            - 20.0 * sum(float(value) for value in reference.get("size_cv", (1.0, 1.0)))
+        ),
         "active_cell_indices": selected_indices,
         "probe_dpi": probe_dpi,
         "template_match_scores": [round(value, 4) for value in template_scores],
