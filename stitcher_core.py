@@ -2933,7 +2933,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 3
+_MINIMAP_CACHE_SCHEMA = 4
 
 
 def _minimap_cache_root() -> Path:
@@ -7471,7 +7471,7 @@ def _estimate_layout(
     # provide an independent check against a false internal dashed line.
     # Dark-hatched staggered maps retain their dedicated seam-first cycle policy.
     if not seam_first_mode:
-        _validate_parallel_vertical_seams(
+        parallel_seam_rejections = _validate_parallel_vertical_seams(
             edges, chosen_cells,
             panel_extent_px=(
                 float(median([panel.shape[1] for panel in panels])),
@@ -7479,6 +7479,13 @@ def _estimate_layout(
             ),
             log=log,
         )
+        for item in parallel_seam_rejections:
+            warnings.append(
+                f"Стык листов {item['sheet_a']}–{item['sheet_b']}: "
+                f"физическая линия не прошла проверку по параллельным межрядным стыкам "
+                f"(расхождение {abs(item['difference_px']):.1f} px); "
+                f"использован источник {item['replacement_source']}."
+            )
 
     # Solve each edge-connected mini-map component independently. Do not add
     # synthetic links between disconnected groups: such links create enormous
