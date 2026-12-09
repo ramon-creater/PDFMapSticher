@@ -1700,6 +1700,10 @@ def _auto_detect_dark_hatched_grid_mapping(
     if len(images) < 2:
         return None
 
+    # The selected range defines the required number of mini-map cells.
+    # Keep this local explicit value for every geometry and validation check.
+    expected_cell_count = len(images)
+
     page_components: List[Optional[dict]] = []
     for offset, image in enumerate(images):
         component = _find_dark_hatched_minimap_component(image, expected_cell_count=len(images))
@@ -2792,12 +2796,13 @@ def _auto_detect_minimap_mapping_uncached(
     The first selected page is used as the mini-map template page.  Candidate
     thumbnail windows are searched, their sheet rectangles are detected and
     de-duplicated, and every page is matched back to the same template. The
-    minimap may contain MORE cells than the selected page range (for example,
-    pages 2–5 of a larger drawing). Existing red-frame and red-diagonal modes
-    are preserved. For large dark-hatched grids, cell geometry is merged across
-    all selected pages and the moving hatch is located by its density change
-    against each cell's cross-page median. A unique one-to-one assignment is
-    required; ambiguous pages trigger manual fallback.
+    minimap must contain exactly as many cells as the selected page range.
+    Existing red-frame, red-diagonal and dark-hatch markers are used only to
+    associate each selected PDF page with one of those cells. For dark-hatched
+    grids, cell geometry is merged across all selected pages and the moving
+    hatch is located by its density change against each cell's cross-page
+    median. A unique one-to-one assignment is required; ambiguous pages trigger
+    manual fallback.
 
     Returned coordinates are scaled to the requested processing DPI.  Sheet IDs
     are range-relative (first page -> sheet 1, next page -> sheet 2, etc.).
