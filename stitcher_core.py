@@ -1176,13 +1176,21 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
 
 
 
-def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]:
+def _find_dark_hatched_minimap_component(
+    page_bgr: np.ndarray,
+    expected_cell_count: int,
+) -> Optional[dict]:
     """Find a large staggered group of equal-sized mini-map cells.
 
     This is deliberately independent of page location and marker colour.  It
     returns geometry only; the current cell is identified later from the
     change in neutral-dark hatch density across the selected pages.
     """
+    if expected_cell_count < 2:
+        return None
+    minimum_candidate_cells = max(
+        2, expected_cell_count - max(1, int(math.ceil(expected_cell_count * 0.15)))
+    )
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
@@ -1217,7 +1225,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < 14:
+        if len(raw) < minimum_candidate_cells:
             continue
 
         # Collapse nested/near-identical contours produced by the same frame.
@@ -1252,7 +1260,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < 14:
+        if len(candidates) < minimum_candidate_cells:
             continue
 
         threshold_best = None
@@ -1264,7 +1272,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < 14:
+            if len(similar) < minimum_candidate_cells:
                 continue
 
             med_w = float(median([box.w for box in similar]))
@@ -1297,7 +1305,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                             visited.add(neighbour)
                             stack.append(neighbour)
 
-                if len(component) < 14:
+                if not (minimum_candidate_cells <= len(component) <= expected_cell_count):
                     continue
                 cv_w = float(np.std([box.w for box in component]) /
                              max(np.mean([box.w for box in component]), 1.0))
@@ -1307,7 +1315,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                     continue
 
                 rows, row_counts = _group_minimap_rows(component)
-                if len(rows) < 3:
+                if not rows:
                     continue
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
@@ -1405,7 +1413,7 @@ def _fit_staggered_26_dark_grid(
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    component = detected_component or _find_dark_hatched_minimap_component(image)
+    component = detected_component or _find_dark_hatched_minimap_component(image, expected_cell_count=26)
     if not isinstance(component, dict) or len(component.get("cells", [])) < 18:
         return None
     detected = list(component["cells"])
@@ -1694,8 +1702,11 @@ def _auto_detect_dark_hatched_grid_mapping(
 
     page_components: List[Optional[dict]] = []
     for offset, image in enumerate(images):
-        component = _find_dark_hatched_minimap_component(image)
-        fitted_26 = _fit_staggered_26_dark_grid(image, component)
+        component = _find_dark_hatched_minimap_component(image, expected_cell_count=len(images))
+        fitted_26 = (
+            _fit_staggered_26_dark_grid(image, component)
+            if len(images) == 26 else None
+        )
         if fitted_26 is not None:
             component = fitted_26
             _log(
@@ -1774,8 +1785,12 @@ def _auto_detect_dark_hatched_grid_mapping(
         ))
         support_counts.append(distinct_pages)
 
-    if len(merged_cells) < 14 or len(merged_cells) > 32:
-        _log(log, f"Межстраничное объединение мини-схемы дало {len(merged_cells)} устойчивых ячеек; для этого распознавателя требуется 14–32.")
+    if len(merged_cells) != expected_cell_count:
+        _log(
+            log,
+            f"Межстраничное объединение мини-схемы дало {len(merged_cells)} ячеек, "
+            f"но для выбранного диапазона из {expected_cell_count} страниц требуется ровно {expected_cell_count}."
+        )
         return None
 
     merged_cells.sort(key=lambda box: (box.center[1], box.center[0]))
@@ -1821,20 +1836,13 @@ def _auto_detect_dark_hatched_grid_mapping(
     is_26_grid = all(
         isinstance(component, dict) and component.get("pattern_key") == "staggered_26_v1"
         for _, component in usable
-    ) and len(merged_cells) == 26
-    if is_26_grid:
-        # This topology has exactly 26 numbered positions and no empty slots.
-        # Retain low-ink cells even when a short selected range does not include
-        # the page on which their hatch becomes active.
-        valid_indices = list(range(len(merged_cells)))
-    else:
-        valid_indices = [
-            index for index, (baseline, activity) in enumerate(zip(cell_baselines, cell_activity))
-            if float(baseline) >= 0.050 or float(activity) >= 0.15
-        ]
-    cells = [merged_cells[index] for index in valid_indices]
-    if len(cells) < len(images) or len(cells) < 14:
-        _log(log, f"После исключения пустых позиций осталось {len(cells)} ячеек для {len(images)} страниц.")
+    ) and expected_cell_count == 26 and len(merged_cells) == expected_cell_count
+    # Cell count is defined by the selected page range. Hatch density is only
+    # evidence for page-to-cell assignment and never adds or removes cells.
+    valid_indices = list(range(len(merged_cells)))
+    cells = list(merged_cells)
+    if len(cells) != expected_cell_count:
+        _log(log, f"Распознано {len(cells)} ячеек при диапазоне из {expected_cell_count} страниц; требуется точное совпадение.")
         return None
 
     rows, row_counts = _group_minimap_rows(cells)
@@ -1993,7 +2001,7 @@ def _select_red_marked_minimap_reference(
     choices = []
     for page_index, image in enumerate(images):
         candidate = _find_red_marked_minimap_grid(image)
-        if candidate is None or len(candidate.get("cells", [])) < int(minimum_cell_count):
+        if candidate is None or len(candidate.get("cells", [])) != int(minimum_cell_count):
             continue
         cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
         quality = (
@@ -2048,8 +2056,8 @@ def _auto_detect_red_marked_grid_mapping(
     reference_page_index, reference = selected_reference
     reference_cells = list(reference["cells"])
     reference_rows = list(reference["row_counts"])
-    if len(reference_cells) < len(images):
-        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в диапазоне {len(images)} страниц.")
+    if len(reference_cells) != len(images):
+        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в выбранном диапазоне {len(images)} страниц; требуется точное совпадение.")
         return None
     _log(
         log,
@@ -2813,12 +2821,17 @@ def _auto_detect_minimap_mapping_uncached(
         # Recognition is useful even though a single fragment cannot produce a
         # complete stitched map; the GUI now allows this diagnostic workflow.
         if count == 1:
-            single_page_26 = _auto_detect_single_page_26_mapping(
+            single_page = _auto_detect_single_page_26_mapping(
                 reference_image, dpi=dpi, log=log
             )
-            if single_page_26 is not None:
-                return single_page_26
-            raise ValueError("Одностраничный режим распознавания поддерживается для подтверждённой 26-листовой мини-схемы. Для других типов выберите диапазон минимум из двух страниц.")
+            if (single_page is not None
+                    and int(single_page.get("minimap_cell_count", 0)) == 1
+                    and len(single_page.get("sheet_cells", [])) == 1):
+                return single_page
+            raise ValueError(
+                "Для выбранной одной страницы мини-схема должна содержать ровно одну ячейку. "
+                "Выберите диапазон, соответствующий полному числу ячеек мини-схемы."
+            )
 
         # Fast path for the exact 26-cell staggered pattern: render the full
         # first page once, then only its normalized mini-map rectangle on later
@@ -2869,13 +2882,19 @@ def _auto_detect_minimap_mapping_uncached(
             red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
             return red_marked_grid_result
 
-    # Preserve the established specialised detector for the 13-cell red-frame
-    # layout.  It also handles index diagrams that move around the page.
-    red_outline_result = _auto_detect_red_outline_mapping(
-        images, start_page=start_page, dpi=dpi, log=log
-    )
-    if red_outline_result is not None:
-        return red_outline_result
+    # The legacy recognizer encodes a fixed 12-cell grid plus a detached
+    # first-sheet cell (13 total). Use it only for an exact 13-page selection.
+    if count == 13:
+        red_outline_result = _auto_detect_red_outline_mapping(
+            images, start_page=start_page, dpi=dpi, log=log
+        )
+        if red_outline_result is not None:
+            if int(red_outline_result.get("minimap_cell_count", 0)) != count:
+                raise ValueError(
+                    f"Распознаватель красной рамки вернул {red_outline_result.get('minimap_cell_count')} ячеек "
+                    f"для диапазона из {count} страниц."
+                )
+            return red_outline_result
 
     # Dark/black hatched thumbnails use cross-page cell consensus.  This path
     # is location-independent and intentionally runs before fixed ROI search.
@@ -2909,7 +2928,7 @@ def _auto_detect_minimap_mapping_uncached(
         # the complete minimap template, then identify the active cell for each
         # selected page. Reject only when there are fewer cells than pages or
         # an implausibly large number of candidate rectangles.
-        if len(boxes) < count or len(boxes) > 32:
+        if len(boxes) != count:
             continue
 
         widths = np.asarray([b.w for b in boxes], dtype=np.float64)
@@ -3018,7 +3037,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 5
+_MINIMAP_CACHE_SCHEMA = 6
 
 
 def _minimap_cache_root() -> Path:
