@@ -16,6 +16,8 @@ from stitcher_core import (
     _validate_parallel_vertical_seams,
     _remove_fragment_frame_lines,
     _remove_seam_annotation_band,
+    _is_confirmed_seam_cleanup_pair,
+    _validate_seam_pair,
     _should_use_full_page_crop_fallback,
 )
 
@@ -205,6 +207,74 @@ class AlignmentSafetyGuardTests(unittest.TestCase):
         )
         self.assertEqual(rejected, [])
         self.assertTrue(all(edge["detail"]["seam_constraint"]["applied"] for edge in edges))
+
+    def test_strong_paired_dashed_guides_remain_eligible_for_cleanup_only(self):
+        pair = {
+            "accepted": False,
+            "rejection_reason": "boundary offset differs from mini-map prior",
+            "candidate_a": {
+                "axis": "x",
+                "side": "right",
+                "coordinate": 1524.0,
+                "detection_mode": "dashed_guide_inset_from_frame",
+                "score": 0.71,
+                "run_fraction": 0.74,
+            },
+            "candidate_b": {
+                "axis": "x",
+                "side": "left",
+                "coordinate": 154.0,
+                "detection_mode": "dashed_guide_inset_from_frame",
+                "score": 0.67,
+                "run_fraction": 0.73,
+            },
+        }
+        accepted, reason = _is_confirmed_seam_cleanup_pair(pair)
+        self.assertTrue(accepted)
+        self.assertEqual(reason, "strong_paired_dashed_cleanup_only")
+
+    def test_weak_or_one_sided_rejected_guides_are_not_removed(self):
+        weak = {
+            "accepted": False,
+            "candidate_a": {
+                "axis": "y", "detection_mode": "dashed_guide_inset_from_frame",
+                "score": 0.34, "run_fraction": 0.20,
+            },
+            "candidate_b": {
+                "axis": "y", "detection_mode": "dashed_guide_inset_from_frame",
+                "score": 0.66, "run_fraction": 0.70,
+            },
+        }
+        one_sided = {"accepted": False, "candidate_a": weak["candidate_a"]}
+        self.assertEqual(_is_confirmed_seam_cleanup_pair(weak),
+                         (False, "rejected_pair_does_not_meet_cleanup_only_thresholds"))
+        self.assertEqual(_is_confirmed_seam_cleanup_pair(one_sided),
+                         (False, "missing_candidate_on_one_page"))
+
+    def test_strong_paired_dashed_seam_can_pass_prior_filter_for_network_validation(self):
+        seam_a = {
+            "axis": "x", "coordinate": 1524.0, "side": "right",
+            "score": 0.71, "run_fraction": 0.74,
+            "detection_mode": "dashed_guide_inset_from_frame",
+        }
+        seam_b = {
+            "axis": "x", "coordinate": 154.0, "side": "left",
+            "score": 0.67, "run_fraction": 0.73,
+            "detection_mode": "dashed_guide_inset_from_frame",
+        }
+        rejected, rejection = _validate_seam_pair(
+            seam_a, seam_b, minimap_delta=(1306.5, 0.0), axis_size=1500,
+            allow_strong_prior_disagreement=False,
+        )
+        accepted, accepted_rejection = _validate_seam_pair(
+            seam_a, seam_b, minimap_delta=(1306.5, 0.0), axis_size=1500,
+            allow_strong_prior_disagreement=True,
+        )
+        self.assertIsNone(rejected)
+        self.assertIsNotNone(rejection)
+        self.assertIsNotNone(accepted)
+        self.assertIsNone(accepted_rejection)
+        self.assertTrue(accepted["mini_map_prior_override"])
 
     def test_frame_removal_masks_the_complete_printed_stroke_width(self):
         image = np.full((600, 800, 3), 255, dtype=np.uint8)
