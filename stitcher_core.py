@@ -3018,7 +3018,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 4
+_MINIMAP_CACHE_SCHEMA = 5
 
 
 def _minimap_cache_root() -> Path:
