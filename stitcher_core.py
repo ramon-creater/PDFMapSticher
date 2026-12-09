@@ -7764,6 +7764,9 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
         if crop_rect is None:
             common_auto_rects, common_auto_diagnostics = detect_common_map_panel(images, log=log)
         local_auto_detections = [detect_map_panel(img) for img in images] if crop_rect is None else []
+        # Keep the original detector output for the report. The processing
+        # rectangles may be replaced by a safe full-page fallback below.
+        local_detection_diagnostics = list(local_auto_detections)
         if crop_rect is None:
             if common_auto_rects is not None:
                 common_auto_diagnostics["fallback_policy"] = "cross_page_consensus"
@@ -8309,7 +8312,7 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 ),
                 "local_detection_rects": [
                     {"pdf_page": int(page_numbers[i]), "rect": list(d[:4]), "found": bool(d[4])}
-                    for i, d in enumerate(local_auto_detections)
+                    for i, d in enumerate(local_detection_diagnostics)
                 ] if crop_rect is None else None,
             },
             "pages": [
