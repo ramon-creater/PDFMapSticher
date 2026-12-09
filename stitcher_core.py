@@ -955,8 +955,9 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
     staggered topology. It finds similarly-sized outlined rectangles, selects
     the largest locally connected group, orders its cells row by row, and
     identifies the current sheet by a red diagonal/outline mark inside one
-    cell. It is intended for larger diagrams (14+ cells); the established
-    9-cell and 13-cell detectors keep their existing paths.
+    cell. A strong red marker also makes compact 9-cell grids (including a
+    two-row 5+4 layout) safe to recognise; smaller or weakly marked groups are
+    still rejected.
     """
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -995,7 +996,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < 14:
+        if len(raw) < 9:
             continue
 
         # Deduplicate contours within this threshold only. Adjacent cells have
@@ -1031,7 +1032,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < 14:
+        if len(candidates) < 9:
             continue
 
         # Try each candidate as a size prototype. This avoids unrelated plan
@@ -1044,7 +1045,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < 14:
+            if len(similar) < 9:
                 continue
             med_w = float(median([box.w for box in similar]))
             med_h = float(median([box.h for box in similar]))
@@ -1073,7 +1074,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                         if neighbour not in visited:
                             visited.add(neighbour)
                             stack.append(neighbour)
-                if len(component) < 14:
+                if len(component) < 9:
                     continue
                 cw = [box.w for box in component]
                 ch = [box.h for box in component]
@@ -1082,7 +1083,13 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if max(cv_w, cv_h) > 0.18:
                     continue
                 rows, row_counts = _group_minimap_rows(component)
-                if len(rows) < 4:
+                if len(rows) < 2:
+                    continue
+                # A compact 9-cell grid is accepted only when both rows have
+                # at least three cells. This rejects accidental groups of
+                # unrelated red-marked rectangles while allowing the common
+                # 5+4 sheet layout.
+                if len(component) < 14 and min(row_counts) < 3:
                     continue
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
@@ -3012,6 +3019,51 @@ def auto_detect_minimap_mapping(
     except Exception as exc:
         _log(log, f"Не удалось сохранить кэш распознавания (результат распознавания сохранён в памяти): {exc}")
     return result
+
+
+def _should_use_full_page_crop_fallback(
+    common_auto_rects: Optional[Sequence[Tuple[int, int, int, int]]],
+    local_auto_detections: Sequence[Tuple[int, int, int, int, bool]],
+) -> bool:
+    """Avoid mixing a few unconfirmed narrow crops with full-page fallbacks.
+
+    When cross-page consensus is absent, partial local detection is not enough
+    to establish a common map viewport. Use the complete page for every sheet
+    rather than clipping only the pages that happened to trigger the detector.
+    """
+    if common_auto_rects is not None or not local_auto_detections:
+        return False
+    found = [bool(item[4]) for item in local_auto_detections]
+    return any(found) and not all(found)
+
+
+def _seam_label_matches_minimap_prior(
+    measured_page_delta_px: float,
+    expected_translation_to_align_px: float,
+    axis_length_px: float,
+) -> Tuple[bool, dict]:
+    """Validate only the axis measured by a seam-label feature match.
+
+    A vertical label can establish X and a horizontal label can establish Y,
+    but a locally consistent feature cluster can still belong to an unrelated
+    repeated caption. The mini-map prior is therefore an independent sanity
+    check on that one measured axis only.
+    """
+    expected_page_delta = -float(expected_translation_to_align_px)
+    tolerance = max(
+        80.0,
+        0.10 * float(axis_length_px),
+        0.12 * abs(expected_page_delta),
+    )
+    difference = abs(float(measured_page_delta_px) - expected_page_delta)
+    return difference <= tolerance, {
+        "expected_page_b_minus_page_a_px": expected_page_delta,
+        "measured_page_b_minus_page_a_px": float(measured_page_delta_px),
+        "difference_from_minimap_px": difference,
+        "tolerance_px": tolerance,
+        "accepted": bool(difference <= tolerance),
+        "measured_axis_only": True,
+    }
 
 
 def _trim_edge_frame_lines(panel: np.ndarray, max_scan: int = 14) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
@@ -6490,8 +6542,12 @@ def _estimate_layout(
     h, w = panels[0].shape[:2]
     med_cell_w = max(1.0, float(median([c.w for c in chosen_cells])))
     med_cell_h = max(1.0, float(median([c.h for c in chosen_cells])))
-    scale_x = w / med_cell_w
-    scale_y = h / med_cell_h
+    # Panel crops can differ across pages. A single narrow/false first-page
+    # crop must not define the scale for the entire sheet grid.
+    median_panel_width = float(median([panel.shape[1] for panel in panels]))
+    median_panel_height = float(median([panel.shape[0] for panel in panels]))
+    scale_x = median_panel_width / med_cell_w
+    scale_y = median_panel_height / med_cell_h
 
     feature_panels = list(registration_panels) if registration_panels is not None else list(panels)
     if len(feature_panels) != len(panels):
@@ -6706,6 +6762,7 @@ def _estimate_layout(
         # label-block matcher is a fallback for pairs where the main drawing
         # itself did not yield a reliable full translation.
         seam_label_match = None
+        seam_label_rejected = None
         if match is None:
             seam_label_match = _estimate_seam_label_translation(
                 line_panels[i], line_panels[j], direction, opposite[direction],
@@ -6724,6 +6781,30 @@ def _estimate_layout(
                     float(trim_b_xy[0] - trim_a_xy[0]),
                     float(trim_b_xy[1] - trim_a_xy[1]),
                 ]
+                measured_axis = int(seam_label_match["measured_axis_index"])
+                axis_length = panels[i].shape[1] if measured_axis == 0 else panels[i].shape[0]
+                accepted_by_prior, prior_diagnostic = _seam_label_matches_minimap_prior(
+                    float(raw_delta[measured_axis]),
+                    float(expected_translation[measured_axis]),
+                    float(axis_length),
+                )
+                seam_label_match["mini_map_prior_check"] = prior_diagnostic
+                if not accepted_by_prior:
+                    seam_label_rejected = dict(seam_label_match)
+                    warnings.append(
+                        f"Стык листов {a.label}–{b.label}: совпадение подписи по оси "
+                        f"{'X' if measured_axis == 0 else 'Y'} отклонено — "
+                        f"расхождение с мини-схемой {prior_diagnostic['difference_from_minimap_px']:.1f} px "
+                        f"(допуск {prior_diagnostic['tolerance_px']:.1f} px)."
+                    )
+                    _log(
+                        log,
+                        f"Стык листов {a.label}–{b.label}: совпадение подписи отклонено "
+                        f"по независимой проверке мини-схемой "
+                        f"({prior_diagnostic['difference_from_minimap_px']:.1f} px; "
+                        f"допуск {prior_diagnostic['tolerance_px']:.1f} px).",
+                    )
+                    seam_label_match = None
 
         # Corner/tick evidence is detected independently of the text block.
         # If the independently measured normal-axis label offset conflicts with
@@ -7056,6 +7137,7 @@ def _estimate_layout(
                 "seam_constraint": seam_constraint,
                 "seam_candidate": seam_candidate,
                 "seam_label_match": seam_label_match,
+                "seam_label_rejected": seam_label_rejected,
                 "seam_corner_match": seam_corner_match,
                 "horizontal_seam_profile_match": horizontal_profile_match,
                 "horizontal_seam_structural_match": horizontal_structural_match,
@@ -7344,6 +7426,7 @@ def _estimate_layout(
                 "seam_constraint": seam_constraint,
                 "seam_candidate": seam_candidate,
                 "seam_label_match": seam_label_match,
+                "seam_label_rejected": seam_label_rejected,
                 "seam_corner_match": seam_corner_match,
                 "horizontal_seam_profile_match": horizontal_profile_match,
                 "horizontal_seam_structural_match": horizontal_structural_match,
@@ -7681,6 +7764,33 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
         if crop_rect is None:
             common_auto_rects, common_auto_diagnostics = detect_common_map_panel(images, log=log)
         local_auto_detections = [detect_map_panel(img) for img in images] if crop_rect is None else []
+        if crop_rect is None:
+            if common_auto_rects is not None:
+                common_auto_diagnostics["fallback_policy"] = "cross_page_consensus"
+            elif _should_use_full_page_crop_fallback(common_auto_rects, local_auto_detections):
+                partial_pages = [
+                    int(page_numbers[index])
+                    for index, item in enumerate(local_auto_detections) if bool(item[4])
+                ]
+                common_auto_diagnostics["fallback_policy"] = (
+                    "full_page_all_due_to_partial_detection_without_consensus"
+                )
+                common_auto_diagnostics["partial_local_detection_pages"] = partial_pages
+                _log(
+                    log,
+                    "Общая рамка основного поля не подтверждена, а локальное обнаружение "
+                    f"сработало только на страницах {partial_pages}. Чтобы не обрезать "
+                    "часть листов и не смешивать разные масштабы, для всех страниц "
+                    "используется полная область."
+                )
+                local_auto_detections = [
+                    (0, 0, int(img.shape[1]), int(img.shape[0]), False)
+                    for img in images
+                ]
+            elif local_auto_detections and all(bool(item[4]) for item in local_auto_detections):
+                common_auto_diagnostics["fallback_policy"] = "all_pages_local_detection"
+            else:
+                common_auto_diagnostics["fallback_policy"] = "all_pages_full_page_no_local_detection"
 
         for idx, (n, img) in enumerate(zip(page_numbers, images)):
             if crop_rect is not None:
@@ -7792,7 +7902,7 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             panels, chosen_cells, log=log,
             seam_panels=seam_panels if use_page_minimap_geometry else panels,
             panel_trim_offsets=panel_trim_offsets if use_page_minimap_geometry else None,
-            calibrate_scale_from_seams=use_page_minimap_geometry,
+            calibrate_scale_from_seams=True,
             registration_panels=registration_panels,
             panel_origin_offsets=[(int(rect[0]), int(rect[1])) for rect in panel_rects],
             seam_fallback_panels=images if use_page_minimap_geometry else None,
@@ -7846,7 +7956,17 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             warnings.append("Общая рамка по страницам не подтверждена; использовано индивидуальное определение рамок. Проверьте диагностическую раскладку.")
         if not all(panel_found):
             missing_pages = [str(page_numbers[i]) for i, ok in enumerate(panel_found) if not ok]
-            warnings.append("Для страниц " + ", ".join(missing_pages) + " не найдена рамка основного поля; использована полная область изображения.")
+            if common_auto_diagnostics.get("fallback_policy") == "full_page_all_due_to_partial_detection_without_consensus":
+                warnings.append(
+                    "Локальное определение рамки удалось только на части страниц, "
+                    "общая рамка не подтверждена; во избежание сильной обрезки "
+                    "для всех страниц использована полная область изображения."
+                )
+            else:
+                warnings.append(
+                    "Для страниц " + ", ".join(missing_pages) +
+                    " не найдена рамка основного поля; использована полная область изображения."
+                )
 
         # Optional cleanup of printed seam guides, nearby labels, and confirmed
         # rectangular fragment frames.
@@ -8133,17 +8253,16 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                     "axis-weighted robust least squares (Huber reweighting), followed by exact crop-origin-corrected mini-map row/column alignment constraints"
                 ),
                 "mini_map_role": (
-                    "sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes"
+                    "sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes; per-page index diagrams are masked when detected"
                     if use_page_minimap_geometry else
-                    "sheet adjacency, seam-side selection, and weak prior for unconstrained axes"
+                    "manually marked sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes"
                 ),
                 "mini_map_registration_masking": (
                     "each page's detected index diagram is masked from pixel registration"
                     if registration_panels is not None else "not applied"
                 ),
                 "seam_scale_calibration": (
-                    "robust median of paired seam-line offsets per axis"
-                    if use_page_minimap_geometry else "page-crop dimensions"
+                    "robust median of paired seam-line offsets per axis for both automatic and manually marked mini-maps"
                 ),
                 "seam_line_role": (
                     "dark-hatched mode: confirmed paired physical boundaries normally own the normal axis; a conflicting guide is overridden only when a connected alternate neighbour path independently corroborates the visual translation; dashed guide takes precedence over solid frame"
@@ -8163,15 +8282,12 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             "regular_grid_alignment_role": (
                     "dark-hatched mode: mini-map cell coordinates define adjacency only; no hard row/column equalities are imposed, and tangential offsets come from measured pixels, paired corners or weak fallback priors"
                     if minimap_method == "dark_hatched_staggered_grid" else
-                    "on automatically detected per-page mini-maps, repeated cell coordinates define common rows and columns; the tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement"
+                    "on non-dark-hatched grids, including manually marked mini-maps, repeated cell coordinates define common rows and columns; tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement"
                 ),
                 "object_boundary_role": "on horizontal seams, two parallel blue-marker-anchored red object-boundary contours are fitted and extrapolated to the seam; both boundary translations must agree before they constrain X",
                 "seam_pairing_role": "neighbor page IDs and edge direction come from the numbered mini-map cells; labels are matched visually as a local 2-D signature, without OCR",
                 "visual_match_role": (
-                    "refines both axes where shared image pixels are available; for the red-outline mode, "
-                    "low-confidence matches are rejected and the per-page mini-map is masked from registration"
-                    if use_page_minimap_geometry else
-                    "refines both translation axes where shared image pixels are available"
+                    "refines both axes where shared image pixels are available; low-confidence matches are rejected when seam calibration is active, and detected per-page mini-maps are masked from registration"
                 ),
                 "manual_adjustment_role": "not part of this release; low-confidence fallback remains explicitly reported",
                 "manual_crop_role": "optional approximate reference-page region; final offsets refined from overlapping pixels",
@@ -8187,6 +8303,10 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 ],
                 "halo_fraction": 0.03 if crop_rect is None else None,
                 "cross_page_consensus": common_auto_diagnostics if crop_rect is None else None,
+                "fallback_policy": (
+                    common_auto_diagnostics.get("fallback_policy", "not_used")
+                    if crop_rect is None else "user_defined_crop"
+                ),
                 "local_detection_rects": [
                     {"pdf_page": int(page_numbers[i]), "rect": list(d[:4]), "found": bool(d[4])}
                     for i, d in enumerate(local_auto_detections)
