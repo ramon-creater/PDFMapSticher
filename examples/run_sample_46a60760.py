@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from stitcher_core import (
     _find_dark_hatched_minimap_component,
+    _find_nine_cell_minimap_grid,
     _find_red_marked_minimap_grid,
     assemble_pdf,
     auto_detect_minimap_mapping,
@@ -31,7 +32,14 @@ def save_page_diagnostics():
             image = load_page_image(doc[index], dpi=120)
             debug = image.copy()
             dark = _find_dark_hatched_minimap_component(image, expected_cell_count=9)
+            nine = _find_nine_cell_minimap_grid(image)
             red = _find_red_marked_minimap_grid(image)
+            if nine:
+                for box in nine.get("cells", []):
+                    cv2.rectangle(debug, (box.x + nine["rect"][0], box.y + nine["rect"][1]),
+                                  (box.x + box.w + nine["rect"][0], box.y + box.h + nine["rect"][1]),
+                                  (255, 0, 0), 2)
+
             if dark:
                 for box in dark.get("cells", []):
                     cv2.rectangle(debug, (box.x, box.y),
@@ -56,7 +64,8 @@ def save_page_diagnostics():
             thumb = cv2.resize(debug, None, fx=scale, fy=scale,
                                interpolation=cv2.INTER_AREA)
             thumbs.append(thumb)
-            print(f"Page {index + 1}: dark={len(dark['cells']) if dark else 0}, "
+            print(f"Page {index + 1}: nine_grid={len(nine['cells']) if nine else 0}, "
+                  f"dark={len(dark['cells']) if dark else 0}, "
                   f"red={len(red['cells']) if red else 0}", flush=True)
 
     thumb_h, thumb_w = thumbs[0].shape[:2]

@@ -14,6 +14,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import json
 import math
 import hashlib
+import itertools
 import os
 
 import cv2
@@ -1371,6 +1372,379 @@ def _find_dark_hatched_minimap_component(
             best_score = threshold_best_score
 
     return best_component
+
+
+
+def _minimap_axis_line_candidates(
+    mask: np.ndarray,
+    horizontal: bool,
+    minimum_length: int,
+) -> List[dict]:
+    """Extract long near-horizontal or near-vertical line segments."""
+    strength = (mask > 0).sum(axis=1 if horizontal else 0)
+    active = np.flatnonzero(strength >= int(minimum_length))
+    groups = _index_runs(active, max_gap=2)
+    candidates: List[dict] = []
+    for first, last in groups:
+        if horizontal:
+            line = np.max(mask[first:last + 1, :], axis=0) > 0
+        else:
+            line = np.max(mask[:, first:last + 1], axis=1) > 0
+        for start, end in _index_runs(np.flatnonzero(line), max_gap=2):
+            length = end - start + 1
+            if length < minimum_length:
+                continue
+            candidates.append({
+                "pos": float((first + last) / 2.0),
+                "start": int(start),
+                "end": int(end + 1),
+                "strength": float(np.mean(strength[first:last + 1])),
+            })
+    return candidates
+
+
+def _find_nine_cell_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
+    """Detect the nine-cell 5+4 minimap from its rectangular line lattice.
+
+    The route contour can cross and visually merge individual cell frames, so
+    contour-per-cell detection is unreliable for this layout. Instead, recover
+    three equally spaced horizontal rules and six equally spaced vertical rules:
+    the first five verticals span both rows, while the sixth closes only the
+    five-cell upper row. The resulting topology is exactly 5 cells above 4.
+    """
+    image = _ensure_bgr_u8(page_bgr)
+    height, width = image.shape[:2]
+    regions = (
+        (0.02, 0.02, 0.46, 0.32),
+        (0.52, 0.02, 0.46, 0.32),
+        (0.02, 0.66, 0.46, 0.32),
+        (0.52, 0.66, 0.46, 0.32),
+    )
+    best = None
+
+    for rx, ry, rw, rh in regions:
+        x0 = int(round(rx * width))
+        y0 = int(round(ry * height))
+        x1 = min(width, int(round((rx + rw) * width)))
+        y1 = min(height, int(round((ry + rh) * height)))
+        roi = image[y0:y1, x0:x1]
+        if roi.shape[0] < 100 or roi.shape[1] < 140:
+            continue
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        binary = cv2.threshold(gray, 225, 255, cv2.THRESH_BINARY_INV)[1]
+        kernel_h = max(15, int(round(roi.shape[1] * 0.10)))
+        kernel_v = max(15, int(round(roi.shape[0] * 0.12)))
+        horizontal_mask = cv2.morphologyEx(
+            binary, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_h, 1)),
+        )
+        vertical_mask = cv2.morphologyEx(
+            binary, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, kernel_v)),
+        )
+        horizontal = _minimap_axis_line_candidates(
+            horizontal_mask, True, max(25, int(round(roi.shape[1] * 0.09)))
+        )
+        vertical = _minimap_axis_line_candidates(
+            vertical_mask, False, max(25, int(round(roi.shape[0] * 0.09)))
+        )
+
+        # A few long drawing/frame lines may also be present in a quadrant.
+        # Keep the strongest candidates to bound the combinatorial grid fit.
+        horizontal = sorted(
+            horizontal, key=lambda item: item["strength"], reverse=True
+        )[:12]
+        vertical = sorted(
+            vertical, key=lambda item: item["strength"], reverse=True
+        )[:14]
+        if len(horizontal) < 3 or len(vertical) < 6:
+            continue
+
+        for horizontal_set in itertools.combinations(horizontal, 3):
+            h0, h1, h2 = sorted(horizontal_set, key=lambda item: item["pos"])
+            y_top, y_middle, y_bottom = h0["pos"], h1["pos"], h2["pos"]
+            pitch_y_top = y_middle - y_top
+            pitch_y_bottom = y_bottom - y_middle
+            if pitch_y_top <= 0 or pitch_y_bottom <= 0:
+                continue
+            pitch_y = (pitch_y_top + pitch_y_bottom) / 2.0
+            row_pitch_error = abs(pitch_y_top - pitch_y_bottom) / max(pitch_y, 1.0)
+            if row_pitch_error > 0.22:
+                continue
+            if not (0.035 * height <= pitch_y <= 0.08 * height):
+                continue
+
+            for vertical_set in itertools.combinations(vertical, 6):
+                columns = sorted(vertical_set, key=lambda item: item["pos"])
+                xs = [item["pos"] for item in columns]
+                pitches = np.diff(np.asarray(xs, dtype=np.float64))
+                pitch_x = float(np.median(pitches))
+                if pitch_x <= 0 or float(np.std(pitches) / pitch_x) > 0.10:
+                    continue
+                if not (0.035 * width <= pitch_x <= 0.08 * width):
+                    continue
+                if not (0.45 <= pitch_x / pitch_y <= 1.0):
+                    continue
+
+                # Five columns continue through both rows; the sixth closes
+                # only the upper row. The black route may cross a line, but
+                # the extracted segment must still cover most of its span.
+                if any(
+                    column["start"] > y_top + 8
+                    or column["end"] < y_bottom - 8
+                    for column in columns[:5]
+                ):
+                    continue
+                if (
+                    columns[5]["start"] > y_top + 8
+                    or columns[5]["end"] < y_middle - 8
+                ):
+                    continue
+
+                def horizontal_coverage(line: dict, left: float, right: float) -> float:
+                    span = max(right - left, 1.0)
+                    overlap = max(
+                        0.0,
+                        min(float(line["end"]), right) -
+                        max(float(line["start"]), left),
+                    )
+                    return overlap / span
+
+                if horizontal_coverage(h0, xs[0], xs[5]) < 0.80:
+                    continue
+                if horizontal_coverage(h1, xs[0], xs[5]) < 0.80:
+                    continue
+                if horizontal_coverage(h2, xs[0], xs[4]) < 0.75:
+                    continue
+
+                grid_width = xs[5] - xs[0]
+                grid_height = y_bottom - y_top
+                if not (0.16 * width <= grid_width <= 0.42 * width):
+                    continue
+                if not (0.07 * height <= grid_height <= 0.20 * height):
+                    continue
+
+                regularity = (
+                    float(np.std(pitches) / pitch_x) + row_pitch_error
+                )
+                line_strength = sum(item["strength"] for item in columns)
+                score = 100.0 - 100.0 * regularity + line_strength / 100.0
+                candidate = {
+                    "score": float(score),
+                    "row_counts": [5, 4],
+                    "grid_edges": {
+                        "x": [float(value) for value in xs],
+                        "y": [float(y_top), float(y_middle), float(y_bottom)],
+                    },
+                    "median_cell_width": float(pitch_x),
+                    "median_cell_height": float(pitch_y),
+                    "region": [x0, y0, x1 - x0, y1 - y0],
+                }
+                if best is None or score > best["score"]:
+                    best = candidate
+
+    if best is None:
+        return None
+
+    xs = best["grid_edges"]["x"]
+    y_top, y_middle, y_bottom = best["grid_edges"]["y"]
+    x_edges = [int(round(value)) for value in xs]
+    y_edges = [
+        int(round(y_top)), int(round(y_middle)), int(round(y_bottom))
+    ]
+    absolute_cells: List[SheetBox] = []
+    for column in range(5):
+        absolute_cells.append(SheetBox(
+            x_edges[column], y_edges[0],
+            max(8, x_edges[column + 1] - x_edges[column]),
+            max(8, y_edges[1] - y_edges[0]),
+        ))
+    for column in range(4):
+        absolute_cells.append(SheetBox(
+            x_edges[column], y_edges[1],
+            max(8, x_edges[column + 1] - x_edges[column]),
+            max(8, y_edges[2] - y_edges[1]),
+        ))
+
+    padding = max(
+        3, int(round(0.08 * min(
+            best["median_cell_width"], best["median_cell_height"]
+        )))
+    )
+    grid_x0 = max(0, x_edges[0] - padding)
+    grid_y0 = max(0, y_edges[0] - padding)
+    grid_x1 = min(width, x_edges[5] + padding)
+    grid_y1 = min(height, y_edges[2] + padding)
+    best["rect"] = (
+        int(grid_x0), int(grid_y0),
+        int(grid_x1 - grid_x0), int(grid_y1 - grid_y0),
+    )
+    best["cells"] = [
+        SheetBox(
+            box.x - grid_x0, box.y - grid_y0, box.w, box.h,
+            str(index + 1),
+        )
+        for index, box in enumerate(absolute_cells)
+    ]
+    return best
+
+
+def _auto_detect_nine_cell_dark_grid_mapping(
+    images: Sequence[np.ndarray],
+    start_page: int,
+    dpi: int,
+    log: Optional[Callable[[str], None]] = None,
+    rendered_dpi: Optional[int] = None,
+) -> Optional[dict]:
+    """Map a 5+4 nine-cell minimap by template location and moving hatch.
+
+    Only the first selected page must yield the complete grid geometry. The
+    compact grid crop is then matched on every page, even when the minimap has
+    moved to another page corner. Active cells are identified by each cell's
+    dark-hatch density relative to its own median across the selected pages.
+    """
+    if len(images) != 9:
+        return None
+
+    reference = _find_nine_cell_minimap_grid(images[0])
+    if reference is None or len(reference.get("cells", [])) != 9:
+        _log(log, "Девятиячеечная мини-схема 5+4 не найдена на первой странице.")
+        return None
+
+    rect_x, rect_y, rect_w, rect_h = reference["rect"]
+    template = images[0][
+        rect_y:rect_y + rect_h, rect_x:rect_x + rect_w
+    ].copy()
+    if template.size == 0:
+        return None
+    cells = reference["cells"]
+
+    matches: List[Match] = []
+    for page_index, image in enumerate(images):
+        try:
+            match = match_template(image, template)
+        except Exception as exc:
+            _log(
+                log,
+                f"Страница {start_page + page_index}: не удалось найти "
+                f"шаблон девятиячеечной мини-схемы ({exc}).",
+            )
+            return None
+        matches.append(match)
+
+    density_matrix = np.asarray([
+        hatch_scores(image, match, cells)
+        for image, match in zip(images, matches)
+    ], dtype=np.float64)
+    if density_matrix.shape != (9, 9):
+        return None
+
+    # Fixed route strokes, labels and frame noise are different for each cell.
+    # Subtracting each cell's own cross-page median isolates the moving hatch.
+    baselines = np.median(density_matrix, axis=0)
+    activity = density_matrix - baselines[None, :]
+    active_indices = np.argmax(activity, axis=1).astype(int)
+    best_scores = activity[np.arange(9), active_indices]
+    second_scores = np.asarray([
+        np.partition(row, -2)[-2] for row in activity
+    ], dtype=np.float64)
+    margins = best_scores - second_scores
+    ratios = best_scores / np.maximum(second_scores, 0.015)
+
+    if set(active_indices.tolist()) != set(range(9)):
+        _log(
+            log,
+            "Девятиячеечная мини-схема: штриховка не дала взаимно-однозначного "
+            "сопоставления девяти страниц с девятью ячейками.",
+        )
+        return None
+    if (
+        float(min(match.score for match in matches)) < 0.42
+        or float(best_scores.min()) < 0.04
+        or float(margins.min()) < 0.025
+        or float(ratios.min()) < 1.60
+    ):
+        _log(
+            log,
+            "Девятиячеечная мини-схема найдена, но межстраничное изменение "
+            "штриховки недостаточно уверенное.",
+        )
+        return None
+
+    probe_dpi = int(rendered_dpi or min(120, max(96, int(dpi))))
+    scale_out = float(dpi) / float(probe_dpi)
+    cell_to_sheet = {
+        int(cell_index): int(page_index + 1)
+        for page_index, cell_index in enumerate(active_indices.tolist())
+    }
+    scaled_cells = []
+    for cell_index, box in enumerate(cells):
+        scaled_cells.append((
+            int(round(box.x * scale_out)),
+            int(round(box.y * scale_out)),
+            max(8, int(round(box.w * scale_out))),
+            max(8, int(round(box.h * scale_out))),
+            cell_to_sheet[cell_index],
+        ))
+    scaled_cells.sort(key=lambda item: item[4])
+
+    page_rects = []
+    for match in matches:
+        page_rects.append((
+            int(round(match.x * scale_out)),
+            int(round(match.y * scale_out)),
+            max(8, int(round(template.shape[1] * match.scale * scale_out))),
+            max(8, int(round(template.shape[0] * match.scale * scale_out))),
+        ))
+
+    min_match = float(min(match.score for match in matches))
+    min_activity = float(best_scores.min())
+    min_margin = float(margins.min())
+    min_ratio = float(ratios.min())
+    result = {
+        "mini_rect": (
+            int(round(rect_x * scale_out)),
+            int(round(rect_y * scale_out)),
+            max(8, int(round(rect_w * scale_out))),
+            max(8, int(round(rect_h * scale_out))),
+        ),
+        "page_minimap_rects": page_rects,
+        "sheet_cells": scaled_cells,
+        "page_sheet_numbers": list(range(1, 10)),
+        "minimap_cell_count": 9,
+        "active_cell_indices": active_indices.tolist(),
+        "grid_row_counts": [5, 4],
+        "probe_dpi": probe_dpi,
+        "template_match_scores": [
+            round(float(match.score), 4) for match in matches
+        ],
+        "active_cell_scores": [
+            round(float(value), 4) for value in best_scores
+        ],
+        "active_cell_score_ratios": [
+            round(float(value), 4) for value in ratios
+        ],
+        "confidence": {
+            "minimum_template_match": min_match,
+            "minimum_active_cell_score": min_activity,
+            "minimum_active_cell_margin": min_margin,
+            "minimum_active_cell_ratio": min_ratio,
+            "grid_cell_count": 9,
+            "grid_row_count": 2,
+            "global_one_to_one_assignment": True,
+        },
+        "method": "dark_hatched_nine_cell_grid_template",
+        "mapping_strategy": "reference_grid_template_and_cross_page_hatch_delta",
+    }
+    _log(
+        log,
+        "Девятиячеечная мини-схема 5+4 распознана: "
+        f"9 страниц сопоставлены с 9 ячейками; "
+        f"минимальное совпадение шаблона {min_match:.3f}; "
+        f"минимальное изменение плотности штриховки {min_activity:.3f}.",
+    )
+    return result
 
 
 # A distinct 26-sheet Moscow-style index.  Unlike the more common 17-sheet
@@ -2874,6 +3248,16 @@ def _auto_detect_minimap_mapping_uncached(
     if red_marked_grid_result is not None:
         return red_marked_grid_result
 
+    # This nine-cell 5+4 layout has a black route contour crossing its cell
+    # frames and moves between page corners. Fit the line lattice on page 1,
+    # then match that compact template on every selected page.
+    nine_cell_result = _auto_detect_nine_cell_dark_grid_mapping(
+        images, start_page=start_page, dpi=dpi,
+        log=log, rendered_dpi=probe_dpi,
+    )
+    if nine_cell_result is not None:
+        return nine_cell_result
+
     # A 96-120 DPI probe can be too coarse for thin cell frames or a narrow red
     # marker. Retry the red-grid path at a higher render resolution before
     # abandoning automatic recognition. The result is rescaled back to the
@@ -2897,6 +3281,14 @@ def _auto_detect_minimap_mapping_uncached(
         if red_marked_grid_result is not None:
             red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
             return red_marked_grid_result
+
+        nine_cell_result = _auto_detect_nine_cell_dark_grid_mapping(
+            high_resolution_images, start_page=start_page, dpi=dpi,
+            log=log, rendered_dpi=retry_probe_dpi,
+        )
+        if nine_cell_result is not None:
+            nine_cell_result["recognition_retry_dpi"] = int(retry_probe_dpi)
+            return nine_cell_result
 
     # The legacy recognizer encodes a fixed 12-cell grid plus a detached
     # first-sheet cell (13 total). Use it only for an exact 13-page selection.

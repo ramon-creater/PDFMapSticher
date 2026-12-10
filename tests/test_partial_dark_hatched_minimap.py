@@ -47,6 +47,26 @@ class PartialDarkHatchedMinimapTests(unittest.TestCase):
         self.assertGreaterEqual(len(result["cells"]), 2)
         self.assertLessEqual(len(result["cells"]), 9)
 
+
+    def test_detects_the_real_five_plus_four_grid_on_source_pdf(self):
+        sample = ROOT / "examples" / "46a60760-2b31-403e-85c0-ac42be21aecb-66-74.pdf"
+        with fitz.open(sample) as document:
+            image = __import__("stitcher_core").load_page_image(document[0], dpi=120)
+        grid = __import__("stitcher_core")._find_nine_cell_minimap_grid(image)
+        self.assertIsNotNone(grid)
+        self.assertEqual(grid["row_counts"], [5, 4])
+        self.assertEqual(len(grid["cells"]), 9)
+
+    def test_recognizes_all_nine_pages_in_the_real_source_pdf(self):
+        sample = ROOT / "examples" / "46a60760-2b31-403e-85c0-ac42be21aecb-66-74.pdf"
+        result = auto_detect_minimap_mapping(str(sample), 1, 9, dpi=200)
+        self.assertEqual(result["method"], "dark_hatched_nine_cell_grid_template")
+        self.assertEqual(result["minimap_cell_count"], 9)
+        self.assertEqual(result["grid_row_counts"], [5, 4])
+        self.assertEqual(result["active_cell_indices"], list(range(9)))
+        self.assertEqual(result["page_sheet_numbers"], list(range(1, 10)))
+        self.assertEqual(len(result["page_minimap_rects"]), 9)
+
     def test_nine_partial_page_observations_merge_to_exact_nine_cell_grid(self):
         # Each page contains only one 2x2 window of the 3x3 minimap. Across
         # pages every physical cell is observed repeatedly, while the active
