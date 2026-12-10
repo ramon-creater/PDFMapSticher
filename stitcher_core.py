@@ -991,7 +991,12 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 float((roi[:, :band] < 222).mean()),
                 float((roi[:, -band:] < 222).mean()),
             )
-            if sum(value >= 0.30 for value in side_support) < 3:
+            # Permit a partially interrupted frame when two sides remain
+            # clear. Requiring three sides on every page defeats cross-page
+            # consensus because the moving hatch can obscure a different side
+            # on each sheet.
+            if (sum(value >= 0.30 for value in side_support) < 2
+                    or max(side_support) < 0.55):
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
@@ -1188,9 +1193,12 @@ def _find_dark_hatched_minimap_component(
     """
     if expected_cell_count < 2:
         return None
-    minimum_candidate_cells = max(
-        2, expected_cell_count - max(1, int(math.ceil(expected_cell_count * 0.15)))
-    )
+    # A page may expose only part of the index: hatch strokes, map
+    # annotations and broken print contours can hide several cell borders.
+    # Do not require almost the whole grid on every page. Two geometrically
+    # consistent cells are enough to contribute observations; the exact total
+    # is validated only after detections from all selected pages are merged.
+    minimum_candidate_cells = 2
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
@@ -1773,7 +1781,10 @@ def _auto_detect_dark_hatched_grid_mapping(
             else:
                 clusters.append([(page_index, box)])
 
-    minimum_support = max(1, int(math.ceil(0.35 * len(images))))
+    # Partial detections are expected. A cell only needs support from a
+    # quarter of the selected pages (at least two pages); the final exact-cell
+    # count, grid regularity and one-to-one hatch assignment remain mandatory.
+    minimum_support = max(2, int(math.ceil(0.25 * len(images))))
     merged_cells: List[SheetBox] = []
     support_counts: List[int] = []
     for cluster in clusters:
