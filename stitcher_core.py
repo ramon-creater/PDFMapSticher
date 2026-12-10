@@ -1454,10 +1454,10 @@ def _find_nine_cell_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
         # Keep the strongest candidates to bound the combinatorial grid fit.
         horizontal = sorted(
             horizontal, key=lambda item: item["strength"], reverse=True
-        )[:12]
+        )[:10]
         vertical = sorted(
             vertical, key=lambda item: item["strength"], reverse=True
-        )[:14]
+        )[:10]
         if len(horizontal) < 3 or len(vertical) < 6:
             continue
 
@@ -1543,6 +1543,10 @@ def _find_nine_cell_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 }
                 if best is None or score > best["score"]:
                     best = candidate
+        # The exact 5+4 lattice with near-perfect pitch is already decisive;
+        # avoid scanning unrelated page quadrants after this strong hit.
+        if best is not None and best["score"] >= 105.0:
+            break
 
     if best is None:
         return None
