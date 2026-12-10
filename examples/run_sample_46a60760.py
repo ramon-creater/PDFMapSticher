@@ -113,7 +113,13 @@ if __name__ == "__main__":
             remove_seam_lines=False,
             log=log,
         )
-        (OUT / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
+        report_data = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
+        if report_data.get("regular_grid_alignment_constraints"):
+            raise RuntimeError(
+                "Dark-hatched mini-map must not impose exact row/column alignment; "
+                f"found {len(report_data['regular_grid_alignment_constraints'])} constraints."
+            )
+        (OUT / "run.log").write_text("\\n".join(log_lines), encoding="utf-8")
         print(f"PNG: {result.output_path}", flush=True)
         print(f"DEBUG: {result.debug_path}", flush=True)
         print(f"REPORT: {result.report_path}", flush=True)
