@@ -1594,6 +1594,47 @@ def _find_nine_cell_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
     return best
 
 
+
+def _match_nine_cell_minimap_template(
+    page_bgr: np.ndarray,
+    template_bgr: np.ndarray,
+) -> Match:
+    """Match the fixed-size nine-cell index with a narrow scale search.
+
+    The selected pages are rendered from the same PDF at one DPI, so the index
+    has effectively constant physical size. A narrow scale window avoids the
+    expensive generic 0.65–1.60 search while still tolerating small raster
+    differences between page objects.
+    """
+    page = _ensure_bgr_u8(page_bgr)
+    template = _ensure_bgr_u8(template_bgr)
+    page_gray = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY)
+    template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    th, tw = template_gray.shape
+    best = Match(0, 0, 1.0, -1.0)
+    for scale in (0.90, 0.95, 1.0, 1.05, 1.10):
+        nw = int(round(tw * scale))
+        nh = int(round(th * scale))
+        if nw < 10 or nh < 10 or nw > page_gray.shape[1] or nh > page_gray.shape[0]:
+            continue
+        candidate = cv2.resize(
+            template_gray, (nw, nh),
+            interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+        )
+        result = cv2.matchTemplate(page_gray, candidate, cv2.TM_CCOEFF_NORMED)
+        _, score, _, location = cv2.minMaxLoc(result)
+        if score > best.score:
+            best = Match(
+                int(location[0]), int(location[1]), float(scale), float(score)
+            )
+    if best.score < 0.42:
+        raise ValueError(
+            f"Не удалось найти девятиячеечную мини-схему "
+            f"(совпадение {best.score:.2f})."
+        )
+    return best
+
+
 def _auto_detect_nine_cell_dark_grid_mapping(
     images: Sequence[np.ndarray],
     start_page: int,
@@ -1627,7 +1668,7 @@ def _auto_detect_nine_cell_dark_grid_mapping(
     matches: List[Match] = []
     for page_index, image in enumerate(images):
         try:
-            match = match_template(image, template)
+            match = _match_nine_cell_minimap_template(image, template)
         except Exception as exc:
             _log(
                 log,
