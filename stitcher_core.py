@@ -14,6 +14,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import json
 import math
 import hashlib
+import itertools
 import os
 
 import cv2
@@ -955,8 +956,8 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
     staggered topology. It finds similarly-sized outlined rectangles, selects
     the largest locally connected group, orders its cells row by row, and
     identifies the current sheet by a red diagonal/outline mark inside one
-    cell. It is intended for larger diagrams (14+ cells); the established
-    9-cell and 13-cell detectors keep their existing paths.
+    cell. A strong, unique red marker and coherent repeated-cell geometry are
+    required; there is no fixed minimum grid size beyond two cells.
     """
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -991,11 +992,16 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 float((roi[:, :band] < 222).mean()),
                 float((roi[:, -band:] < 222).mean()),
             )
-            if sum(value >= 0.30 for value in side_support) < 3:
+            # Permit a partially interrupted frame when two sides remain
+            # clear. Requiring three sides on every page defeats cross-page
+            # consensus because the moving hatch can obscure a different side
+            # on each sheet.
+            if (sum(value >= 0.30 for value in side_support) < 2
+                    or max(side_support) < 0.55):
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < 14:
+        if len(raw) < 2:
             continue
 
         # Deduplicate contours within this threshold only. Adjacent cells have
@@ -1031,7 +1037,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < 14:
+        if len(candidates) < 2:
             continue
 
         # Try each candidate as a size prototype. This avoids unrelated plan
@@ -1044,7 +1050,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < 14:
+            if len(similar) < 2:
                 continue
             med_w = float(median([box.w for box in similar]))
             med_h = float(median([box.h for box in similar]))
@@ -1073,7 +1079,7 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                         if neighbour not in visited:
                             visited.add(neighbour)
                             stack.append(neighbour)
-                if len(component) < 14:
+                if len(component) < 2:
                     continue
                 cw = [box.w for box in component]
                 ch = [box.h for box in component]
@@ -1082,8 +1088,12 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
                 if max(cv_w, cv_h) > 0.18:
                     continue
                 rows, row_counts = _group_minimap_rows(component)
-                if len(rows) < 4:
+                if not rows:
                     continue
+                # Grid size is not a recognition criterion. Two or more
+                # repeated cells are sufficient when their dimensions, row /
+                # column pitch, connected topology and unique active marker
+                # agree. One-row and one-column mini-maps are valid layouts.
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
                 if row_pitch.size and (
@@ -1172,13 +1182,24 @@ def _find_red_marked_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
 
 
 
-def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]:
+def _find_dark_hatched_minimap_component(
+    page_bgr: np.ndarray,
+    expected_cell_count: int,
+) -> Optional[dict]:
     """Find a large staggered group of equal-sized mini-map cells.
 
     This is deliberately independent of page location and marker colour.  It
     returns geometry only; the current cell is identified later from the
     change in neutral-dark hatch density across the selected pages.
     """
+    if expected_cell_count < 2:
+        return None
+    # A page may expose only part of the index: hatch strokes, map
+    # annotations and broken print contours can hide several cell borders.
+    # Do not require almost the whole grid on every page. Two geometrically
+    # consistent cells are enough to contribute observations; the exact total
+    # is validated only after detections from all selected pages are merged.
+    minimum_candidate_cells = 2
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
@@ -1213,7 +1234,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                 continue
             raw.append(SheetBox(int(x), int(y), int(w), int(h)))
 
-        if len(raw) < 14:
+        if len(raw) < minimum_candidate_cells:
             continue
 
         # Collapse nested/near-identical contours produced by the same frame.
@@ -1248,7 +1269,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
             if not duplicate:
                 candidates.append(box)
 
-        if len(candidates) < 14:
+        if len(candidates) < minimum_candidate_cells:
             continue
 
         threshold_best = None
@@ -1260,7 +1281,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                 if 0.80 <= box.w / max(seed.w, 1) <= 1.25
                 and 0.80 <= box.h / max(seed.h, 1) <= 1.25
             ]
-            if len(similar) < 14:
+            if len(similar) < minimum_candidate_cells:
                 continue
 
             med_w = float(median([box.w for box in similar]))
@@ -1293,7 +1314,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                             visited.add(neighbour)
                             stack.append(neighbour)
 
-                if len(component) < 14:
+                if not (minimum_candidate_cells <= len(component) <= expected_cell_count):
                     continue
                 cv_w = float(np.std([box.w for box in component]) /
                              max(np.mean([box.w for box in component]), 1.0))
@@ -1303,7 +1324,7 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
                     continue
 
                 rows, row_counts = _group_minimap_rows(component)
-                if len(rows) < 3:
+                if not rows:
                     continue
                 row_y = [float(median([box.center[1] for box in row])) for row in rows]
                 row_pitch = np.diff(row_y)
@@ -1351,6 +1372,448 @@ def _find_dark_hatched_minimap_component(page_bgr: np.ndarray) -> Optional[dict]
             best_score = threshold_best_score
 
     return best_component
+
+
+
+def _minimap_axis_line_candidates(
+    mask: np.ndarray,
+    horizontal: bool,
+    minimum_length: int,
+) -> List[dict]:
+    """Extract long near-horizontal or near-vertical line segments."""
+    strength = (mask > 0).sum(axis=1 if horizontal else 0)
+    active = np.flatnonzero(strength >= int(minimum_length))
+    groups = _index_runs(active, max_gap=2)
+    candidates: List[dict] = []
+    for first, last in groups:
+        if horizontal:
+            line = np.max(mask[first:last + 1, :], axis=0) > 0
+        else:
+            line = np.max(mask[:, first:last + 1], axis=1) > 0
+        for start, end in _index_runs(np.flatnonzero(line), max_gap=2):
+            length = end - start + 1
+            if length < minimum_length:
+                continue
+            candidates.append({
+                "pos": float((first + last) / 2.0),
+                "start": int(start),
+                "end": int(end + 1),
+                "strength": float(np.mean(strength[first:last + 1])),
+            })
+    return candidates
+
+
+def _find_nine_cell_minimap_grid(page_bgr: np.ndarray) -> Optional[dict]:
+    """Detect the nine-cell 5+4 minimap from its rectangular line lattice.
+
+    The route contour can cross and visually merge individual cell frames, so
+    contour-per-cell detection is unreliable for this layout. Instead, recover
+    three equally spaced horizontal rules and six equally spaced vertical rules:
+    the first five verticals span both rows, while the sixth closes only the
+    five-cell upper row. The resulting topology is exactly 5 cells above 4.
+    """
+    image = _ensure_bgr_u8(page_bgr)
+    height, width = image.shape[:2]
+    regions = (
+        (0.02, 0.02, 0.46, 0.32),
+        (0.52, 0.02, 0.46, 0.32),
+        (0.02, 0.66, 0.46, 0.32),
+        (0.52, 0.66, 0.46, 0.32),
+    )
+    best = None
+
+    for rx, ry, rw, rh in regions:
+        x0 = int(round(rx * width))
+        y0 = int(round(ry * height))
+        x1 = min(width, int(round((rx + rw) * width)))
+        y1 = min(height, int(round((ry + rh) * height)))
+        roi = image[y0:y1, x0:x1]
+        if roi.shape[0] < 100 or roi.shape[1] < 140:
+            continue
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        binary = cv2.threshold(gray, 225, 255, cv2.THRESH_BINARY_INV)[1]
+        kernel_h = max(15, int(round(roi.shape[1] * 0.10)))
+        kernel_v = max(15, int(round(roi.shape[0] * 0.12)))
+        horizontal_mask = cv2.morphologyEx(
+            binary, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_h, 1)),
+        )
+        vertical_mask = cv2.morphologyEx(
+            binary, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, kernel_v)),
+        )
+        horizontal = _minimap_axis_line_candidates(
+            horizontal_mask, True, max(25, int(round(roi.shape[1] * 0.09)))
+        )
+        vertical = _minimap_axis_line_candidates(
+            vertical_mask, False, max(25, int(round(roi.shape[0] * 0.09)))
+        )
+
+        # A few long drawing/frame lines may also be present in a quadrant.
+        # Keep the strongest candidates to bound the combinatorial grid fit.
+        horizontal = sorted(
+            horizontal, key=lambda item: item["strength"], reverse=True
+        )[:10]
+        vertical = sorted(
+            vertical, key=lambda item: item["strength"], reverse=True
+        )[:10]
+        if len(horizontal) < 3 or len(vertical) < 6:
+            continue
+
+        for horizontal_set in itertools.combinations(horizontal, 3):
+            h0, h1, h2 = sorted(horizontal_set, key=lambda item: item["pos"])
+            y_top, y_middle, y_bottom = h0["pos"], h1["pos"], h2["pos"]
+            pitch_y_top = y_middle - y_top
+            pitch_y_bottom = y_bottom - y_middle
+            if pitch_y_top <= 0 or pitch_y_bottom <= 0:
+                continue
+            pitch_y = (pitch_y_top + pitch_y_bottom) / 2.0
+            row_pitch_error = abs(pitch_y_top - pitch_y_bottom) / max(pitch_y, 1.0)
+            if row_pitch_error > 0.22:
+                continue
+            if not (0.035 * height <= pitch_y <= 0.08 * height):
+                continue
+
+            for vertical_set in itertools.combinations(vertical, 6):
+                columns = sorted(vertical_set, key=lambda item: item["pos"])
+                xs = [item["pos"] for item in columns]
+                pitches = np.diff(np.asarray(xs, dtype=np.float64))
+                pitch_x = float(np.median(pitches))
+                if pitch_x <= 0 or float(np.std(pitches) / pitch_x) > 0.10:
+                    continue
+                if not (0.035 * width <= pitch_x <= 0.08 * width):
+                    continue
+                if not (0.45 <= pitch_x / pitch_y <= 1.0):
+                    continue
+
+                # Five columns continue through both rows; the sixth closes
+                # only the upper row. The black route may cross a line, but
+                # the extracted segment must still cover most of its span.
+                if any(
+                    column["start"] > y_top + 8
+                    or column["end"] < y_bottom - 8
+                    for column in columns[:5]
+                ):
+                    continue
+                if (
+                    columns[5]["start"] > y_top + 8
+                    or columns[5]["end"] < y_middle - 8
+                ):
+                    continue
+
+                def horizontal_coverage(line: dict, left: float, right: float) -> float:
+                    span = max(right - left, 1.0)
+                    overlap = max(
+                        0.0,
+                        min(float(line["end"]), right) -
+                        max(float(line["start"]), left),
+                    )
+                    return overlap / span
+
+                if horizontal_coverage(h0, xs[0], xs[5]) < 0.80:
+                    continue
+                if horizontal_coverage(h1, xs[0], xs[5]) < 0.80:
+                    continue
+                if horizontal_coverage(h2, xs[0], xs[4]) < 0.75:
+                    continue
+
+                grid_width = xs[5] - xs[0]
+                grid_height = y_bottom - y_top
+                if not (0.16 * width <= grid_width <= 0.42 * width):
+                    continue
+                if not (0.07 * height <= grid_height <= 0.20 * height):
+                    continue
+
+                regularity = (
+                    float(np.std(pitches) / pitch_x) + row_pitch_error
+                )
+                line_strength = sum(item["strength"] for item in columns)
+                score = 100.0 - 100.0 * regularity + line_strength / 100.0
+                candidate = {
+                    "score": float(score),
+                    "row_counts": [5, 4],
+                    "grid_edges": {
+                        "x": [float(value) for value in xs],
+                        "y": [float(y_top), float(y_middle), float(y_bottom)],
+                    },
+                    "median_cell_width": float(pitch_x),
+                    "median_cell_height": float(pitch_y),
+                    "region": [x0, y0, x1 - x0, y1 - y0],
+                }
+                if best is None or score > best["score"]:
+                    best = candidate
+        # The exact 5+4 lattice with near-perfect pitch is already decisive;
+        # avoid scanning unrelated page quadrants after this strong hit.
+        if best is not None and best["score"] >= 105.0:
+            break
+
+    if best is None:
+        return None
+
+    xs = best["grid_edges"]["x"]
+    y_top, y_middle, y_bottom = best["grid_edges"]["y"]
+    x_edges = [int(round(value)) for value in xs]
+    y_edges = [
+        int(round(y_top)), int(round(y_middle)), int(round(y_bottom))
+    ]
+    absolute_cells: List[SheetBox] = []
+    for column in range(5):
+        absolute_cells.append(SheetBox(
+            x_edges[column], y_edges[0],
+            max(8, x_edges[column + 1] - x_edges[column]),
+            max(8, y_edges[1] - y_edges[0]),
+        ))
+    for column in range(4):
+        absolute_cells.append(SheetBox(
+            x_edges[column], y_edges[1],
+            max(8, x_edges[column + 1] - x_edges[column]),
+            max(8, y_edges[2] - y_edges[1]),
+        ))
+
+    padding = max(
+        3, int(round(0.08 * min(
+            best["median_cell_width"], best["median_cell_height"]
+        )))
+    )
+    grid_x0 = max(0, x_edges[0] - padding)
+    grid_y0 = max(0, y_edges[0] - padding)
+    grid_x1 = min(width, x_edges[5] + padding)
+    grid_y1 = min(height, y_edges[2] + padding)
+    best["rect"] = (
+        int(grid_x0), int(grid_y0),
+        int(grid_x1 - grid_x0), int(grid_y1 - grid_y0),
+    )
+    best["cells"] = [
+        SheetBox(
+            box.x - grid_x0, box.y - grid_y0, box.w, box.h,
+            str(index + 1),
+        )
+        for index, box in enumerate(absolute_cells)
+    ]
+    return best
+
+
+
+def _match_nine_cell_minimap_template(
+    page_bgr: np.ndarray,
+    template_bgr: np.ndarray,
+) -> Match:
+    """Match the fixed-size nine-cell index with a narrow scale search.
+
+    The selected pages are rendered from the same PDF at one DPI, so the index
+    has effectively constant physical size. A narrow scale window avoids the
+    expensive generic 0.65–1.60 search while still tolerating small raster
+    differences between page objects.
+    """
+    page = _ensure_bgr_u8(page_bgr)
+    template = _ensure_bgr_u8(template_bgr)
+    page_gray = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY)
+    template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    th, tw = template_gray.shape
+    best = Match(0, 0, 1.0, -1.0)
+    for scale in (0.90, 0.95, 1.0, 1.05, 1.10):
+        nw = int(round(tw * scale))
+        nh = int(round(th * scale))
+        if nw < 10 or nh < 10 or nw > page_gray.shape[1] or nh > page_gray.shape[0]:
+            continue
+        candidate = cv2.resize(
+            template_gray, (nw, nh),
+            interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+        )
+        result = cv2.matchTemplate(page_gray, candidate, cv2.TM_CCOEFF_NORMED)
+        _, score, _, location = cv2.minMaxLoc(result)
+        if score > best.score:
+            best = Match(
+                int(location[0]), int(location[1]), float(scale), float(score)
+            )
+    if best.score < 0.42:
+        raise ValueError(
+            f"Не удалось найти девятиячеечную мини-схему "
+            f"(совпадение {best.score:.2f})."
+        )
+    return best
+
+
+def _auto_detect_nine_cell_dark_grid_mapping(
+    images: Sequence[np.ndarray],
+    start_page: int,
+    dpi: int,
+    log: Optional[Callable[[str], None]] = None,
+    rendered_dpi: Optional[int] = None,
+) -> Optional[dict]:
+    """Map a 5+4 nine-cell minimap by template location and moving hatch.
+
+    Only the first selected page must yield the complete grid geometry. The
+    compact grid crop is then matched on every page, even when the minimap has
+    moved to another page corner. Active cells are identified by each cell's
+    dark-hatch density relative to its own median across the selected pages.
+    """
+    if len(images) != 9:
+        return None
+
+    reference = _find_nine_cell_minimap_grid(images[0])
+    if reference is None or len(reference.get("cells", [])) != 9:
+        _log(log, "Девятиячеечная мини-схема 5+4 не найдена на первой странице.")
+        return None
+
+    rect_x, rect_y, rect_w, rect_h = reference["rect"]
+    template = images[0][
+        rect_y:rect_y + rect_h, rect_x:rect_x + rect_w
+    ].copy()
+    if template.size == 0:
+        return None
+    cells = reference["cells"]
+
+    matches: List[Match] = []
+    for page_index, image in enumerate(images):
+        try:
+            match = _match_nine_cell_minimap_template(image, template)
+        except Exception as exc:
+            _log(
+                log,
+                f"Страница {start_page + page_index}: не удалось найти "
+                f"шаблон девятиячеечной мини-схемы ({exc}).",
+            )
+            return None
+        matches.append(match)
+
+    density_matrix = np.asarray([
+        hatch_scores(image, match, cells)
+        for image, match in zip(images, matches)
+    ], dtype=np.float64)
+    if density_matrix.shape != (9, 9):
+        return None
+
+    # Fixed route strokes, labels and frame noise are different for each cell.
+    # Subtracting each cell's own cross-page median isolates the moving hatch.
+    baselines = np.median(density_matrix, axis=0)
+    activity = density_matrix - baselines[None, :]
+    local_active_indices = np.argmax(activity, axis=1).astype(int)
+    local_best_scores = activity[np.arange(9), local_active_indices]
+    second_scores = np.asarray([
+        np.partition(row, -2)[-2] for row in activity
+    ], dtype=np.float64)
+    local_margins = local_best_scores - second_scores
+    local_ratios = local_best_scores / np.maximum(second_scores, 0.015)
+
+    global_assignment = _assign_hatched_cells_globally(
+        density_matrix, cross_page_baseline=True
+    )
+    if global_assignment is None:
+        _log(log, "Девятиячеечная мини-схема: не удалось построить глобальное сопоставление.")
+        return None
+    active_indices = np.asarray(
+        global_assignment["assigned_indices"], dtype=int
+    )
+    best_scores = np.asarray(
+        global_assignment["assigned_activity"], dtype=np.float64
+    )
+    margins = best_scores - second_scores
+    ratios = best_scores / np.maximum(second_scores, 0.015)
+    min_match_score = float(min(match.score for match in matches))
+
+    _log(
+        log,
+        "Девятиячеечная мини-схема: совпадения шаблона="
+        + ",".join(f"{match.score:.3f}" for match in matches)
+        + "; локальные ячейки="
+        + ",".join(str(value + 1) for value in local_active_indices)
+        + "; глобальные ячейки="
+        + ",".join(str(value + 1) for value in active_indices)
+        + "; минимальная активность="
+        + f"{float(best_scores.min()):.4f}; "
+        + f"минимальная доля={float(global_assignment['minimum_assignment_share']):.3f}.",
+    )
+
+    if (
+        min_match_score < 0.42
+        or not global_assignment.get("confidence", False)
+        or set(active_indices.tolist()) != set(range(9))
+    ):
+        _log(
+            log,
+            "Девятиячеечная мини-схема найдена, но межстраничное изменение "
+            "штриховки недостаточно уверенное.",
+        )
+        return None
+
+    probe_dpi = int(rendered_dpi or min(120, max(96, int(dpi))))
+    scale_out = float(dpi) / float(probe_dpi)
+    cell_to_sheet = {
+        int(cell_index): int(page_index + 1)
+        for page_index, cell_index in enumerate(active_indices.tolist())
+    }
+    scaled_cells = []
+    for cell_index, box in enumerate(cells):
+        scaled_cells.append((
+            int(round(box.x * scale_out)),
+            int(round(box.y * scale_out)),
+            max(8, int(round(box.w * scale_out))),
+            max(8, int(round(box.h * scale_out))),
+            cell_to_sheet[cell_index],
+        ))
+    scaled_cells.sort(key=lambda item: item[4])
+
+    page_rects = []
+    for match in matches:
+        page_rects.append((
+            int(round(match.x * scale_out)),
+            int(round(match.y * scale_out)),
+            max(8, int(round(template.shape[1] * match.scale * scale_out))),
+            max(8, int(round(template.shape[0] * match.scale * scale_out))),
+        ))
+
+    min_match = float(min(match.score for match in matches))
+    min_activity = float(best_scores.min())
+    min_margin = float(margins.min())
+    min_ratio = float(ratios.min())
+    result = {
+        "mini_rect": (
+            int(round(rect_x * scale_out)),
+            int(round(rect_y * scale_out)),
+            max(8, int(round(rect_w * scale_out))),
+            max(8, int(round(rect_h * scale_out))),
+        ),
+        "page_minimap_rects": page_rects,
+        "sheet_cells": scaled_cells,
+        "page_sheet_numbers": list(range(1, 10)),
+        "minimap_cell_count": 9,
+        "active_cell_indices": active_indices.tolist(),
+        "local_active_cell_indices": local_active_indices.tolist(),
+        "grid_row_counts": [5, 4],
+        "probe_dpi": probe_dpi,
+        "template_match_scores": [
+            round(float(match.score), 4) for match in matches
+        ],
+        "active_cell_scores": [
+            round(float(value), 4) for value in best_scores
+        ],
+        "active_cell_score_ratios": [
+            round(float(value), 4) for value in ratios
+        ],
+        "confidence": {
+            "minimum_template_match": min_match,
+            "minimum_active_cell_score": min_activity,
+            "minimum_active_cell_margin": min_margin,
+            "minimum_active_cell_ratio": min_ratio,
+            "minimum_global_assignment_share": float(global_assignment["minimum_assignment_share"]),
+            "global_assignment_confident": bool(global_assignment["confidence"]),
+            "grid_cell_count": 9,
+            "grid_row_count": 2,
+            "global_one_to_one_assignment": True,
+        },
+        "method": "dark_hatched_nine_cell_grid_template",
+        "mapping_strategy": "reference_grid_template_and_cross_page_hatch_delta",
+    }
+    _log(
+        log,
+        "Девятиячеечная мини-схема 5+4 распознана: "
+        f"9 страниц сопоставлены с 9 ячейками; "
+        f"минимальное совпадение шаблона {min_match:.3f}; "
+        f"минимальное изменение плотности штриховки {min_activity:.3f}.",
+    )
+    return result
 
 
 # A distinct 26-sheet Moscow-style index.  Unlike the more common 17-sheet
@@ -1401,7 +1864,7 @@ def _fit_staggered_26_dark_grid(
     image = _ensure_bgr_u8(page_bgr)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    component = detected_component or _find_dark_hatched_minimap_component(image)
+    component = detected_component or _find_dark_hatched_minimap_component(image, expected_cell_count=26)
     if not isinstance(component, dict) or len(component.get("cells", [])) < 18:
         return None
     detected = list(component["cells"])
@@ -1688,10 +2151,17 @@ def _auto_detect_dark_hatched_grid_mapping(
     if len(images) < 2:
         return None
 
+    # The selected range defines the required number of mini-map cells.
+    # Keep this local explicit value for every geometry and validation check.
+    expected_cell_count = len(images)
+
     page_components: List[Optional[dict]] = []
     for offset, image in enumerate(images):
-        component = _find_dark_hatched_minimap_component(image)
-        fitted_26 = _fit_staggered_26_dark_grid(image, component)
+        component = _find_dark_hatched_minimap_component(image, expected_cell_count=len(images))
+        fitted_26 = (
+            _fit_staggered_26_dark_grid(image, component)
+            if len(images) == 26 else None
+        )
         if fitted_26 is not None:
             component = fitted_26
             _log(
@@ -1754,7 +2224,10 @@ def _auto_detect_dark_hatched_grid_mapping(
             else:
                 clusters.append([(page_index, box)])
 
-    minimum_support = max(1, int(math.ceil(0.35 * len(images))))
+    # Partial detections are expected. A cell only needs support from a
+    # quarter of the selected pages (at least two pages); the final exact-cell
+    # count, grid regularity and one-to-one hatch assignment remain mandatory.
+    minimum_support = max(2, int(math.ceil(0.25 * len(images))))
     merged_cells: List[SheetBox] = []
     support_counts: List[int] = []
     for cluster in clusters:
@@ -1770,8 +2243,12 @@ def _auto_detect_dark_hatched_grid_mapping(
         ))
         support_counts.append(distinct_pages)
 
-    if len(merged_cells) < 14 or len(merged_cells) > 32:
-        _log(log, f"Межстраничное объединение мини-схемы дало {len(merged_cells)} устойчивых ячеек; для этого распознавателя требуется 14–32.")
+    if len(merged_cells) != expected_cell_count:
+        _log(
+            log,
+            f"Межстраничное объединение мини-схемы дало {len(merged_cells)} ячеек, "
+            f"но для выбранного диапазона из {expected_cell_count} страниц требуется ровно {expected_cell_count}."
+        )
         return None
 
     merged_cells.sort(key=lambda box: (box.center[1], box.center[0]))
@@ -1817,20 +2294,13 @@ def _auto_detect_dark_hatched_grid_mapping(
     is_26_grid = all(
         isinstance(component, dict) and component.get("pattern_key") == "staggered_26_v1"
         for _, component in usable
-    ) and len(merged_cells) == 26
-    if is_26_grid:
-        # This topology has exactly 26 numbered positions and no empty slots.
-        # Retain low-ink cells even when a short selected range does not include
-        # the page on which their hatch becomes active.
-        valid_indices = list(range(len(merged_cells)))
-    else:
-        valid_indices = [
-            index for index, (baseline, activity) in enumerate(zip(cell_baselines, cell_activity))
-            if float(baseline) >= 0.050 or float(activity) >= 0.15
-        ]
-    cells = [merged_cells[index] for index in valid_indices]
-    if len(cells) < len(images) or len(cells) < 14:
-        _log(log, f"После исключения пустых позиций осталось {len(cells)} ячеек для {len(images)} страниц.")
+    ) and expected_cell_count == 26 and len(merged_cells) == expected_cell_count
+    # Cell count is defined by the selected page range. Hatch density is only
+    # evidence for page-to-cell assignment and never adds or removes cells.
+    valid_indices = list(range(len(merged_cells)))
+    cells = list(merged_cells)
+    if len(cells) != expected_cell_count:
+        _log(log, f"Распознано {len(cells)} ячеек при диапазоне из {expected_cell_count} страниц; требуется точное совпадение.")
         return None
 
     rows, row_counts = _group_minimap_rows(cells)
@@ -1976,15 +2446,45 @@ def _auto_detect_dark_hatched_grid_mapping(
         "mapping_strategy": "cross_page_grid_consensus_and_dark_hatch_global_assignment" if global_assignment else "cross_page_grid_consensus_and_dark_hatch",
     }
 
+def _select_red_marked_minimap_reference(
+    images: Sequence[np.ndarray],
+    minimum_cell_count: int,
+) -> Optional[Tuple[int, dict]]:
+    """Choose the clearest usable red-marked grid from any selected page.
+
+    The first page may have partially obscured cell borders or a title block
+    intersecting the mini-map. A later page can provide a cleaner template.
+    Printed cell digits are not used; the grid geometry and red active mark are.
+    """
+    choices = []
+    for page_index, image in enumerate(images):
+        candidate = _find_red_marked_minimap_grid(image)
+        if candidate is None or len(candidate.get("cells", [])) != int(minimum_cell_count):
+            continue
+        cv_w, cv_h = candidate.get("size_cv", (1.0, 1.0))
+        quality = (
+            len(candidate["cells"]) * 100.0
+            + min(float(candidate.get("active_score_ratio", 0.0)), 20.0) * 2.0
+            + float(candidate.get("active_score", 0.0)) * 10.0
+            - 20.0 * (float(cv_w) + float(cv_h))
+        )
+        choices.append((float(quality), int(page_index), candidate))
+    if not choices:
+        return None
+    _, page_index, candidate = max(choices, key=lambda item: item[0])
+    return page_index, candidate
+
+
 def _auto_detect_red_marked_grid_mapping(
     images: Sequence[np.ndarray],
     start_page: int,
     dpi: int,
     log: Optional[Callable[[str], None]] = None,
+    rendered_dpi: Optional[int] = None,
 ) -> Optional[dict]:
-    """Map pages to cells by matching one reference grid and reading red marks.
+    """Map pages to cells by matching the clearest reference grid and red marks.
 
-    The first selected page supplies the cell geometry and row-major cell order.
+    The page with the highest-confidence usable grid supplies cell geometry and row-major order.
     Later pages are *not* required to yield 21 independent contour detections:
     the reference grid is located as a whole by template matching, then red
     pixels are measured only inside its predicted cell boxes.  This avoids
@@ -1999,19 +2499,35 @@ def _auto_detect_red_marked_grid_mapping(
     if len(images) < 2:
         return None
 
-    reference = _find_red_marked_minimap_grid(images[0])
-    if reference is None:
-        _log(log, f"Страница {start_page}: не удалось определить эталонную сетку ячеек с красной отметкой.")
+    # Do not assume that the first PDF page is the cleanest mini-map source.
+    selected_reference = _select_red_marked_minimap_reference(
+        images, minimum_cell_count=len(images)
+    )
+    if selected_reference is None:
+        _log(
+            log,
+            f"Страницы {start_page}–{start_page + len(images) - 1}: "
+            "не удалось определить устойчивую сетку с красной отметкой ни на одной странице."
+        )
         return None
 
+    reference_page_index, reference = selected_reference
     reference_cells = list(reference["cells"])
     reference_rows = list(reference["row_counts"])
-    if len(reference_cells) < len(images):
-        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в диапазоне {len(images)} страниц.")
+    if len(reference_cells) != len(images):
+        _log(log, f"На эталонной мини-схеме {len(reference_cells)} ячеек, а в выбранном диапазоне {len(images)} страниц; требуется точное совпадение.")
         return None
+    _log(
+        log,
+        f"Эталон мини-схемы выбран со страницы {start_page + reference_page_index}; "
+        f"найдено {len(reference_cells)} ячеек, строк: {len(reference_rows)}."
+    )
 
     rx, ry, rw, rh = map(int, reference["rect"])
-    ref_image = _ensure_bgr_u8(images[0])
+    # The rectangle belongs to the selected reference page, which may not be
+    # page 1. Using images[0] here mixes coordinate systems and can crop an
+    # unrelated region when a later page supplied the best template.
+    ref_image = _ensure_bgr_u8(images[reference_page_index])
     if (rw < 40 or rh < 40 or rx < 0 or ry < 0 or
             rx + rw > ref_image.shape[1] or ry + rh > ref_image.shape[0]):
         _log(log, "Эталонная область мини-схемы выходит за границы страницы.")
@@ -2031,7 +2547,11 @@ def _auto_detect_red_marked_grid_mapping(
     if template.size == 0:
         return None
 
-    probe_dpi = min(120, max(96, int(dpi)))
+    probe_dpi = (
+        int(rendered_dpi)
+        if rendered_dpi is not None
+        else min(120, max(96, int(dpi)))
+    )
     selected_indices: List[int] = []
     page_rects: List[Tuple[int, int, int, int]] = []
     template_scores: List[float] = []
@@ -2137,25 +2657,29 @@ def _auto_detect_red_marked_grid_mapping(
     rx0, ry0, _, _ = map(int, reference["rect"])
     scale_out = float(dpi) / float(probe_dpi)
     scaled_cells = []
+    first_page_template_scale = float(template_scales[0])
     for cell_index, box in enumerate(reference_cells):
         sheet_id = cell_to_sheet.get(cell_index)
         if sheet_id is None:
             sheet_id = next(remaining_sheet_ids)
         scaled_cells.append((
-            int(round((box.x - rx0) * scale_out)),
-            int(round((box.y - ry0) * scale_out)),
-            max(8, int(round(box.w * scale_out))),
-            max(8, int(round(box.h * scale_out))),
+            int(round((box.x - rx0) * first_page_template_scale * scale_out)),
+            int(round((box.y - ry0) * first_page_template_scale * scale_out)),
+            max(8, int(round(box.w * first_page_template_scale * scale_out))),
+            max(8, int(round(box.h * first_page_template_scale * scale_out))),
             int(sheet_id),
         ))
     # Sorting by logical sheet ID makes the returned cell table deterministic.
     scaled_cells.sort(key=lambda item: item[4])
 
-    scaled_rect = tuple(int(round(value * scale_out)) for value in reference["rect"])
     scaled_page_rects = [
         tuple(int(round(value * scale_out)) for value in rect)
         for rect in page_rects
     ]
+    # assemble_pdf uses mini_rect as the coordinate origin for sheet_cells on
+    # the first selected page. The canonical template may come from any page,
+    # but page_minimap_rects[0] is the correct first-page origin.
+    scaled_rect = scaled_page_rects[0]
     page_sheet_numbers = list(range(1, len(images) + 1))
     _log(
         log,
@@ -2169,6 +2693,13 @@ def _auto_detect_red_marked_grid_mapping(
         "sheet_cells": scaled_cells,
         "page_sheet_numbers": page_sheet_numbers,
         "minimap_cell_count": len(reference_cells),
+        "reference_page_number": int(start_page + reference_page_index),
+        "reference_grid_quality": float(
+            len(reference_cells) * 100.0
+            + min(float(reference.get("active_score_ratio", 0.0)), 20.0) * 2.0
+            + float(reference.get("active_score", 0.0)) * 10.0
+            - 20.0 * sum(float(value) for value in reference.get("size_cv", (1.0, 1.0)))
+        ),
         "active_cell_indices": selected_indices,
         "probe_dpi": probe_dpi,
         "template_match_scores": [round(value, 4) for value in template_scores],
@@ -2719,12 +3250,13 @@ def _auto_detect_minimap_mapping_uncached(
     The first selected page is used as the mini-map template page.  Candidate
     thumbnail windows are searched, their sheet rectangles are detected and
     de-duplicated, and every page is matched back to the same template. The
-    minimap may contain MORE cells than the selected page range (for example,
-    pages 2–5 of a larger drawing). Existing red-frame and red-diagonal modes
-    are preserved. For large dark-hatched grids, cell geometry is merged across
-    all selected pages and the moving hatch is located by its density change
-    against each cell's cross-page median. A unique one-to-one assignment is
-    required; ambiguous pages trigger manual fallback.
+    minimap must contain exactly as many cells as the selected page range.
+    Existing red-frame, red-diagonal and dark-hatch markers are used only to
+    associate each selected PDF page with one of those cells. For dark-hatched
+    grids, cell geometry is merged across all selected pages and the moving
+    hatch is located by its density change against each cell's cross-page
+    median. A unique one-to-one assignment is required; ambiguous pages trigger
+    manual fallback.
 
     Returned coordinates are scaled to the requested processing DPI.  Sheet IDs
     are range-relative (first page -> sheet 1, next page -> sheet 2, etc.).
@@ -2748,12 +3280,17 @@ def _auto_detect_minimap_mapping_uncached(
         # Recognition is useful even though a single fragment cannot produce a
         # complete stitched map; the GUI now allows this diagnostic workflow.
         if count == 1:
-            single_page_26 = _auto_detect_single_page_26_mapping(
+            single_page = _auto_detect_single_page_26_mapping(
                 reference_image, dpi=dpi, log=log
             )
-            if single_page_26 is not None:
-                return single_page_26
-            raise ValueError("Одностраничный режим распознавания поддерживается для подтверждённой 26-листовой мини-схемы. Для других типов выберите диапазон минимум из двух страниц.")
+            if (single_page is not None
+                    and int(single_page.get("minimap_cell_count", 0)) == 1
+                    and len(single_page.get("sheet_cells", [])) == 1):
+                return single_page
+            raise ValueError(
+                "Для выбранной одной страницы мини-схема должна содержать ровно одну ячейку. "
+                "Выберите диапазон, соответствующий полному числу ячеек мини-схемы."
+            )
 
         # Fast path for the exact 26-cell staggered pattern: render the full
         # first page once, then only its normalized mini-map rectangle on later
@@ -2780,13 +3317,61 @@ def _auto_detect_minimap_mapping_uncached(
     if red_marked_grid_result is not None:
         return red_marked_grid_result
 
-    # Preserve the established specialised detector for the 13-cell red-frame
-    # layout.  It also handles index diagrams that move around the page.
-    red_outline_result = _auto_detect_red_outline_mapping(
-        images, start_page=start_page, dpi=dpi, log=log
+    # This nine-cell 5+4 layout has a black route contour crossing its cell
+    # frames and moves between page corners. Fit the line lattice on page 1,
+    # then match that compact template on every selected page.
+    nine_cell_result = _auto_detect_nine_cell_dark_grid_mapping(
+        images, start_page=start_page, dpi=dpi,
+        log=log, rendered_dpi=probe_dpi,
     )
-    if red_outline_result is not None:
-        return red_outline_result
+    if nine_cell_result is not None:
+        return nine_cell_result
+
+    # A 96-120 DPI probe can be too coarse for thin cell frames or a narrow red
+    # marker. Retry the red-grid path at a higher render resolution before
+    # abandoning automatic recognition. The result is rescaled back to the
+    # requested processing DPI by the mapping routine.
+    retry_probe_dpi = min(240, max(180, int(dpi)))
+    if retry_probe_dpi > probe_dpi:
+        _log(
+            log,
+            f"Красная мини-схема не распознана при {probe_dpi} DPI; "
+            f"повторная проверка при {retry_probe_dpi} DPI."
+        )
+        with fitz.open(pdf_path) as retry_doc:
+            high_resolution_images = [
+                load_page_image(retry_doc[page_number - 1], dpi=retry_probe_dpi)
+                for page_number in range(start_page, end_page + 1)
+            ]
+        red_marked_grid_result = _auto_detect_red_marked_grid_mapping(
+            high_resolution_images, start_page=start_page,
+            dpi=dpi, log=log, rendered_dpi=retry_probe_dpi
+        )
+        if red_marked_grid_result is not None:
+            red_marked_grid_result["recognition_retry_dpi"] = int(retry_probe_dpi)
+            return red_marked_grid_result
+
+        nine_cell_result = _auto_detect_nine_cell_dark_grid_mapping(
+            high_resolution_images, start_page=start_page, dpi=dpi,
+            log=log, rendered_dpi=retry_probe_dpi,
+        )
+        if nine_cell_result is not None:
+            nine_cell_result["recognition_retry_dpi"] = int(retry_probe_dpi)
+            return nine_cell_result
+
+    # The legacy recognizer encodes a fixed 12-cell grid plus a detached
+    # first-sheet cell (13 total). Use it only for an exact 13-page selection.
+    if count == 13:
+        red_outline_result = _auto_detect_red_outline_mapping(
+            images, start_page=start_page, dpi=dpi, log=log
+        )
+        if red_outline_result is not None:
+            if int(red_outline_result.get("minimap_cell_count", 0)) != count:
+                raise ValueError(
+                    f"Распознаватель красной рамки вернул {red_outline_result.get('minimap_cell_count')} ячеек "
+                    f"для диапазона из {count} страниц."
+                )
+            return red_outline_result
 
     # Dark/black hatched thumbnails use cross-page cell consensus.  This path
     # is location-independent and intentionally runs before fixed ROI search.
@@ -2820,7 +3405,7 @@ def _auto_detect_minimap_mapping_uncached(
         # the complete minimap template, then identify the active cell for each
         # selected page. Reject only when there are fewer cells than pages or
         # an implausibly large number of candidate rectangles.
-        if len(boxes) < count or len(boxes) > 32:
+        if len(boxes) != count:
             continue
 
         widths = np.asarray([b.w for b in boxes], dtype=np.float64)
@@ -2929,7 +3514,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 3
+_MINIMAP_CACHE_SCHEMA = 6
 
 
 def _minimap_cache_root() -> Path:
@@ -3014,6 +3599,51 @@ def auto_detect_minimap_mapping(
     return result
 
 
+def _should_use_full_page_crop_fallback(
+    common_auto_rects: Optional[Sequence[Tuple[int, int, int, int]]],
+    local_auto_detections: Sequence[Tuple[int, int, int, int, bool]],
+) -> bool:
+    """Avoid mixing a few unconfirmed narrow crops with full-page fallbacks.
+
+    When cross-page consensus is absent, partial local detection is not enough
+    to establish a common map viewport. Use the complete page for every sheet
+    rather than clipping only the pages that happened to trigger the detector.
+    """
+    if common_auto_rects is not None or not local_auto_detections:
+        return False
+    found = [bool(item[4]) for item in local_auto_detections]
+    return any(found) and not all(found)
+
+
+def _seam_label_matches_minimap_prior(
+    measured_page_delta_px: float,
+    expected_translation_to_align_px: float,
+    axis_length_px: float,
+) -> Tuple[bool, dict]:
+    """Validate only the axis measured by a seam-label feature match.
+
+    A vertical label can establish X and a horizontal label can establish Y,
+    but a locally consistent feature cluster can still belong to an unrelated
+    repeated caption. The mini-map prior is therefore an independent sanity
+    check on that one measured axis only.
+    """
+    expected_page_delta = -float(expected_translation_to_align_px)
+    tolerance = max(
+        80.0,
+        0.10 * float(axis_length_px),
+        0.12 * abs(expected_page_delta),
+    )
+    difference = abs(float(measured_page_delta_px) - expected_page_delta)
+    return difference <= tolerance, {
+        "expected_page_b_minus_page_a_px": expected_page_delta,
+        "measured_page_b_minus_page_a_px": float(measured_page_delta_px),
+        "difference_from_minimap_px": difference,
+        "tolerance_px": tolerance,
+        "accepted": bool(difference <= tolerance),
+        "measured_axis_only": True,
+    }
+
+
 def _trim_edge_frame_lines(panel: np.ndarray, max_scan: int = 14) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
     """Remove only near-edge, page-frame rules from an approximate crop.
 
@@ -3090,6 +3720,159 @@ def _boxes_are_neighbours(a: SheetBox, b: SheetBox) -> bool:
     return _neighbor_direction(a, b) is not None
 
 
+def _find_panel_crop_origin_outliers(
+    chosen_cells: Sequence[SheetBox],
+    panel_origin_offsets: Sequence[Tuple[int, int]],
+    *,
+    panel_extent_px: Optional[Tuple[float, float]] = None,
+    tolerance_ratio: float = 0.035,
+) -> dict:
+    """Find isolated crop-origin shifts inside repeated mini-map rows/columns.
+
+    A row/column with three or more sheets has a usable majority: if exactly
+    one panel origin differs materially from the median, that page is treated
+    as a crop-layout outlier. This also covers a three-sheet row, where the
+    former four-sheet minimum missed the title page in the 26-sheet example.
+    Two-sheet groups remain ambiguous and are deliberately not classified.
+    """
+    if len(chosen_cells) != len(panel_origin_offsets):
+        raise ValueError("Количество координат начала фрагментов не совпадает с мини-схемой.")
+    if len(chosen_cells) < 3:
+        return {"row_y": {}, "column_x": {}}
+
+    median_w = max(1.0, float(median([cell.w for cell in chosen_cells])))
+    median_h = max(1.0, float(median([cell.h for cell in chosen_cells])))
+    tolerances = {
+        "row": max(2.0, tolerance_ratio * median_h),
+        "column": max(2.0, tolerance_ratio * median_w),
+    }
+    if panel_extent_px is None:
+        origin_thresholds = {0: 6.0, 1: 6.0}
+    else:
+        origin_thresholds = {
+            0: max(4.0, 0.008 * float(panel_extent_px[0])),
+            1: max(4.0, 0.008 * float(panel_extent_px[1])),
+        }
+
+    def coordinate_clusters(attr: str, tolerance: float) -> List[List[int]]:
+        ordered = sorted(
+            range(len(chosen_cells)),
+            key=lambda idx: (getattr(chosen_cells[idx], attr), idx),
+        )
+        groups: List[List[int]] = []
+        for idx in ordered:
+            value = float(getattr(chosen_cells[idx], attr))
+            if not groups:
+                groups.append([idx])
+                continue
+            centre = float(median([float(getattr(chosen_cells[item], attr))
+                                   for item in groups[-1]]))
+            if abs(value - centre) <= tolerance:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+        return [group for group in groups if len(group) >= 3]
+
+    result = {"row_y": {}, "column_x": {}}
+    for groups, axis, key in (
+        (coordinate_clusters("y", tolerances["row"]), 1, "row_y"),
+        (coordinate_clusters("x", tolerances["column"]), 0, "column_x"),
+    ):
+        threshold = float(origin_thresholds[axis])
+        for group in groups:
+            values = [float(panel_origin_offsets[idx][axis]) for idx in group]
+            centre = float(np.median(values))
+            outliers = [
+                idx for idx in group
+                if abs(float(panel_origin_offsets[idx][axis]) - centre) > threshold
+            ]
+            # Exactly one outlier means the other two or more pages support
+            # the common crop origin. Multiple shifted pages remain ambiguous.
+            if len(outliers) != 1:
+                continue
+            idx = outliers[0]
+            result[key][idx] = {
+                "median_px": centre,
+                "threshold_px": threshold,
+                "value_px": float(panel_origin_offsets[idx][axis]),
+                "members": [int(chosen_cells[item].label) for item in group],
+            }
+    return result
+
+
+def _mini_map_panel_origin_delta(
+    i: int,
+    j: int,
+    direction: str,
+    panel_origin_offsets: Sequence[Tuple[int, int]],
+    chosen_cells: Sequence[SheetBox],
+    crop_origin_outliers: dict,
+) -> Tuple[Tuple[float, float], Optional[dict]]:
+    """Return crop-origin delta, suppressing a detected outlier on the tangent axis.
+
+    For a left/right neighbour pair, only the Y crop-origin shift can corrupt
+    same-row alignment. For an up/down pair, only X can corrupt same-column
+    alignment. The normal-axis crop-origin delta is retained for seam geometry.
+    """
+    source_delta = (
+        float(panel_origin_offsets[j][0] - panel_origin_offsets[i][0]),
+        float(panel_origin_offsets[j][1] - panel_origin_offsets[i][1]),
+    )
+    applied = [source_delta[0], source_delta[1]]
+    ignored_axes = []
+    if direction in {"left", "right"}:
+        for idx in (i, j):
+            info = crop_origin_outliers.get("row_y", {}).get(idx)
+            if info is not None:
+                applied[1] = 0.0
+                ignored_axes.append({
+                    "axis": "y",
+                    "outlier_sheet": int(chosen_cells[idx].label),
+                    "outlier_panel_origin_px": info["value_px"],
+                    "row_median_px": info["median_px"],
+                    "outlier_threshold_px": info["threshold_px"],
+                    "row_members": info["members"],
+                    "reason": "single_panel_crop_origin_outlier_in_three_or_more_sheet_row",
+                })
+                break
+    elif direction in {"up", "down"}:
+        for idx in (i, j):
+            info = crop_origin_outliers.get("column_x", {}).get(idx)
+            if info is not None:
+                applied[0] = 0.0
+                ignored_axes.append({
+                    "axis": "x",
+                    "outlier_sheet": int(chosen_cells[idx].label),
+                    "outlier_panel_origin_px": info["value_px"],
+                    "column_median_px": info["median_px"],
+                    "outlier_threshold_px": info["threshold_px"],
+                    "column_members": info["members"],
+                    "reason": "single_panel_crop_origin_outlier_in_three_or_more_sheet_column",
+                })
+                break
+    if not ignored_axes:
+        return (applied[0], applied[1]), None
+    return (applied[0], applied[1]), {
+        "source_delta_px": [source_delta[0], source_delta[1]],
+        "applied_delta_px": [applied[0], applied[1]],
+        "ignored_axes": ignored_axes,
+    }
+
+
+def _should_apply_regular_grid_alignment(
+    calibrate_scale_from_seams: bool, seam_first_mode: bool = False
+) -> bool:
+    """Return whether mini-map row/column equalities may be imposed.
+
+    Dark-hatched mini-maps provide reliable sheet topology, but their marked
+    cell coordinates are approximate. In seam-first mode, measured pixel,
+    seam-boundary and paired-corner translations must remain authoritative;
+    exact row/column equalities can otherwise overwrite those measurements.
+    The legacy/red-outline path retains its established grid-alignment step.
+    """
+    return bool(calibrate_scale_from_seams and not seam_first_mode)
+
+
 def _regular_grid_alignment_constraints(
     edges: List[dict],
     chosen_cells: Sequence[SheetBox],
@@ -3108,13 +3891,11 @@ def _regular_grid_alignment_constraints(
 
     For cells whose top (row) or left (column) coordinates fall in the same
     tight cluster, constrain only the corresponding tangential translation.
-    The crop-origin difference is retained because the stitched panels may start
-    at different positions on their source PDF pages.  However, a single page
-    whose detected crop origin is a clear outlier within an otherwise stable row
-    or column must not drag that sheet: the crop detector may have followed a
-    local seam/frame line instead of the common viewport.  In that case the
-    affected row/column constraints are skipped, leaving physical seam and
-    perpendicular-tick evidence to determine the position.
+    Normally the crop-origin difference is retained because the panels may start
+    at different positions on their source pages. If exactly one crop origin is
+    an outlier within a group of at least three, its crop-origin delta is
+    suppressed: the row/column alignment is applied in local crop coordinates.
+    Groups with multiple shifted origins remain ambiguous and are not corrected.
 
     The normal axis of a confirmed seam is never replaced by this helper.
     """
@@ -3151,10 +3932,10 @@ def _regular_grid_alignment_constraints(
         threshold = float(crop_origin_outlier_thresholds[axis])
         outliers = [idx for idx in group
                     if abs(float(panel_origin_offsets[idx][axis]) - centre) > threshold]
-        # Only a single isolated outlier is classified as a detector anomaly.
-        # If several pages share an alternate crop origin, preserve their
-        # relative offset because it may be a real page-template difference.
-        return (set(outliers) if len(outliers) == 1 and len(group) >= 4 else set(), centre, threshold)
+        # In a three-or-more-sheet row/column, the median is supported by
+        # at least two pages. Preserve groups with multiple shifted origins:
+        # they may share a legitimate alternate page template.
+        return (set(outliers) if len(outliers) == 1 and len(group) >= 3 else set(), centre, threshold)
 
     def coordinate_clusters(attr: str, tolerance: float) -> List[List[int]]:
         ordered = sorted(range(len(chosen_cells)), key=lambda idx: (getattr(chosen_cells[idx], attr), idx))
@@ -3192,23 +3973,34 @@ def _regular_grid_alignment_constraints(
             detail = edge.get("detail", {})
             involved_outliers = [idx for idx in (i, j) if idx in origin_outliers]
             if involved_outliers:
+                # The outlying crop start belongs to the page layout, not the
+                # geographic map position. In this common row the tangent Y
+                # alignment is therefore zero, rather than the raw crop delta.
+                desired = 0.0
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "row", "axis": "y", "expected_delta_px": desired,
-                    "applied": False,
-                    "reason": "single-page panel crop-origin outlier within an otherwise stable mini-map row; preserve seam/tick/global evidence instead of propagating the crop offset",
+                    "applied": True,
+                    "reason": "single-page panel crop-origin outlier suppressed; same-row map fragments aligned in local crop coordinates",
                     "members": members,
                     "crop_origin_median_px": origin_median,
                     "crop_origin_outlier_threshold_px": origin_threshold,
                     "outlier_sheets": [chosen_cells[idx].label for idx in involved_outliers],
                     "outlier_crop_origins_px": [int(panel_origin_offsets[idx][axis]) for idx in involved_outliers],
+                    "source_crop_origin_delta_px": float(panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]),
+                    "crop_origin_delta_suppressed": True,
                 }
-                continue
             visual = detail.get("visual_page_b_minus_page_a")
-            if visual is not None:
+            visual_axis_weights = detail.get("axis_weights") or edge.get("axis_weights") or []
+            visual_axis_weight = (
+                float(visual_axis_weights[axis])
+                if visual is not None and len(visual_axis_weights) > axis else 0.0
+            )
+            if visual is not None and visual_axis_weight >= weight:
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "row", "axis": "y", "expected_delta_px": desired,
-                    "visual_delta_px": float(visual[axis]), "applied": False,
-                    "reason": "accepted full-image visual registration has priority",
+                    "visual_delta_px": float(visual[axis]),
+                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "reason": "visual registration has stronger evidence on the row-alignment axis",
                     "members": members,
                 }
                 continue
@@ -3223,8 +4015,11 @@ def _regular_grid_alignment_constraints(
                 "grid_kind": "row", "axis": "y", "delta_px": desired,
                 "previous_delta_px": previous, "weight": float(weight),
                 "members": members, "coordinate_tolerance_px": float(tolerances["row"]),
-                "source_page_crop_origin_delta_px": desired,
+                "source_page_crop_origin_delta_px": float(
+                    panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]
+                ),
                 "mini_map_coordinate_delta_ignored_as_marking_noise": True,
+                "crop_origin_delta_suppressed": bool(involved_outliers),
                 "hard_alignment_applied": False,
             }
             corner = detail.get("seam_corner_match")
@@ -3257,23 +4052,34 @@ def _regular_grid_alignment_constraints(
             detail = edge.get("detail", {})
             involved_outliers = [idx for idx in (i, j) if idx in origin_outliers]
             if involved_outliers:
+                # The outlying crop start belongs to the page layout, not the
+                # geographic map position. In this common column the tangent X
+                # alignment is therefore zero in local crop coordinates.
+                desired = 0.0
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "column", "axis": "x", "expected_delta_px": desired,
-                    "applied": False,
-                    "reason": "single-page panel crop-origin outlier within an otherwise stable mini-map column; preserve seam/tick/global evidence instead of propagating the crop offset",
+                    "applied": True,
+                    "reason": "single-page panel crop-origin outlier suppressed; same-column map fragments aligned in local crop coordinates",
                     "members": members,
                     "crop_origin_median_px": origin_median,
                     "crop_origin_outlier_threshold_px": origin_threshold,
                     "outlier_sheets": [chosen_cells[idx].label for idx in involved_outliers],
                     "outlier_crop_origins_px": [int(panel_origin_offsets[idx][axis]) for idx in involved_outliers],
+                    "source_crop_origin_delta_px": float(panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]),
+                    "crop_origin_delta_suppressed": True,
                 }
-                continue
             visual = detail.get("visual_page_b_minus_page_a")
-            if visual is not None:
+            visual_axis_weights = detail.get("axis_weights") or edge.get("axis_weights") or []
+            visual_axis_weight = (
+                float(visual_axis_weights[axis])
+                if visual is not None and len(visual_axis_weights) > axis else 0.0
+            )
+            if visual is not None and visual_axis_weight >= weight:
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "column", "axis": "x", "expected_delta_px": desired,
-                    "visual_delta_px": float(visual[axis]), "applied": False,
-                    "reason": "accepted full-image visual registration has priority",
+                    "visual_delta_px": float(visual[axis]),
+                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "reason": "visual registration has stronger evidence on the column-alignment axis",
                     "members": members,
                 }
                 continue
@@ -3288,8 +4094,11 @@ def _regular_grid_alignment_constraints(
                 "grid_kind": "column", "axis": "x", "delta_px": desired,
                 "previous_delta_px": previous, "weight": float(weight),
                 "members": members, "coordinate_tolerance_px": float(tolerances["column"]),
-                "source_page_crop_origin_delta_px": desired,
+                "source_page_crop_origin_delta_px": float(
+                    panel_origin_offsets[edge_j][axis] - panel_origin_offsets[edge_i][axis]
+                ),
                 "mini_map_coordinate_delta_ignored_as_marking_noise": True,
+                "crop_origin_delta_suppressed": bool(involved_outliers),
                 "hard_alignment_applied": False,
             }
             corner = detail.get("seam_corner_match")
@@ -3493,12 +4302,12 @@ def _validate_seam_pair(
         reasons.append(f"weak boundary evidence (min score {score:.3f} < {score_threshold:.3f})")
     if run_fraction < minimum_run:
         reasons.append(f"short/discontinuous boundary support (min run {run_fraction:.3f} < {minimum_run:.3f})")
-    # For the dark-hatched 17-sheet topology, the staggered mini-map has a
-    # non-metric row spacing: its vertical cell offsets can differ materially
-    # from the real printed fragment boundary.  A strong paired dashed guide
-    # must therefore be allowed to overrule that broad prior.  Keep the old
-    # sanity gate for every other minimap mode and for weak/partial candidates
-    # (e.g. the misleading short guide on the 10-15 bridge).
+    # A strong paired dashed guide can be more accurate than the approximate
+    # mini-map prior, even on a regular/manual grid. Allow that candidate through
+    # only when both sides have strong, continuous support. The caller must then
+    # compare parallel joins / alternate graph paths before solving; isolated
+    # disagreements are rejected by those network-level checks. Weak or partial
+    # candidates still have to pass the ordinary mini-map sanity gate.
     strong_prior_override = bool(
         allow_strong_prior_disagreement and dashed_pair
         and score >= 0.50 and run_fraction >= 0.40
@@ -3813,6 +4622,40 @@ def _axis_centerline_mask(
     }
 
 
+def _is_confirmed_seam_cleanup_pair(seam_pair: Optional[dict]) -> Tuple[bool, str]:
+    """Decide whether a paired seam may be erased independently of placement.
+
+    Alignment acceptance and cleanup acceptance are different decisions. A
+    strong dashed guide can be correctly identified on both adjacent sheets
+    while its measured translation is rejected by the mini-map or global seam
+    network. Such a line is still safe to erase because the operation uses its
+    local pixel coordinate and never changes page placement.
+    """
+    if not isinstance(seam_pair, dict):
+        return False, "no_paired_seam_candidate"
+    if bool(seam_pair.get("accepted")):
+        return True, "alignment_validated_pair"
+
+    first = seam_pair.get("candidate_a")
+    second = seam_pair.get("candidate_b")
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False, "missing_candidate_on_one_page"
+
+    dashed_mode = "dashed_guide_inset_from_frame"
+    both_dashed = (
+        first.get("detection_mode") == dashed_mode
+        and second.get("detection_mode") == dashed_mode
+    )
+    min_score = min(float(first.get("score", 0.0)), float(second.get("score", 0.0)))
+    min_run = min(
+        float(first.get("run_fraction", 0.0)),
+        float(second.get("run_fraction", 0.0)),
+    )
+    if both_dashed and min_score >= 0.55 and min_run >= 0.40:
+        return True, "strong_paired_dashed_cleanup_only"
+    return False, "rejected_pair_does_not_meet_cleanup_only_thresholds"
+
+
 def _remove_seam_annotation_band(
     panel: np.ndarray,
     candidate: Optional[dict],
@@ -3836,8 +4679,14 @@ def _remove_seam_annotation_band(
     if not candidate.get("pair_confirmed", False):
         return result, {"removed": False, "reason": "seam_not_confirmed_on_both_pages"}
     text_only = bool(candidate.get("text_only", False))
-    if not text_only and (score < 0.30 or run_fraction < 0.25):
-        return result, {"removed": False, "reason": "weak_or_discontinuous_candidate",
+    # pair_confirmed is set only after _validate_seam_pair has accepted BOTH
+    # page-side candidates using the boundary-type-specific support thresholds
+    # (0.15 for dashed+dashed, 0.22 for mixed dashed/frame, 0.58 for solid).
+    # Do not impose a second generic 0.25 run threshold here: it silently kept
+    # accepted short dashed guides, including the sheet-3 left edge in the
+    # 66-74 test, in the final raster.
+    if not text_only and score < 0.30:
+        return result, {"removed": False, "reason": "weak_boundary_score",
                         "score": score, "run_fraction": run_fraction}
 
     h, w = result.shape[:2]
@@ -3863,6 +4712,14 @@ def _remove_seam_annotation_band(
         search_radius = max(4, min(9, int(round(half_band_px * 0.42))))
         line_mask, guide_details = _axis_centerline_mask(
             band, axis, local_coordinate, search_radius, dark_threshold=220
+        )
+        # Extend only across the physical stroke width, not along its length.
+        # The detected centreline can be thinner than the printed 2-4 px rule.
+        width_kernel = (3, 1) if axis == "x" else (1, 3)
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, width_kernel),
+            iterations=1,
         )
 
     max_channel = band.max(axis=2).astype(np.int16)
@@ -3918,6 +4775,8 @@ def _remove_seam_annotation_band(
         "removed": True, "axis": axis,
         "line_orientation": "horizontal" if axis == "y" else "vertical",
         "side": candidate.get("side"), "coordinate": coordinate,
+        "cleanup_confirmation_reason": candidate.get("cleanup_confirmation_reason", "alignment_validated_pair"),
+        "alignment_seam_pair_accepted": bool(candidate.get("alignment_seam_pair_accepted", True)),
         "band": [lo, hi], "half_band_px": half_band_px,
         "label_search_pad_px": label_pad, "score": score,
         "run_fraction": run_fraction, "removed_pixels": removed_pixels,
@@ -3958,13 +4817,18 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_x = int(details["selected_local_coordinate"])
-        stripe = line_mask[:, local_x:local_x + 1]
-        coverage = float(np.any(stripe > 0, axis=1).mean())
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)),
+            iterations=1,
+        )
+        coverage = float(np.any(line_mask > 0, axis=1).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
-            "coverage": coverage, "mask": stripe.copy(),
-            "rect": (x0 + local_x, 0, 1, h),
+            "coverage": coverage, "mask": line_mask.copy(),
+            "rect": (x0, 0, x1 - x0, h),
             "coordinate": x0 + local_x,
+            "stripe_width_px": int(details.get("stripe_width_px", 1)),
             "support_fraction": support,
             "source": details.get("selected_source", "unknown"),
         }
@@ -3979,13 +4843,18 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         if not details.get("found"):
             return
         local_y = int(details["selected_local_coordinate"])
-        stripe = line_mask[local_y:local_y + 1, :]
-        coverage = float(np.any(stripe > 0, axis=0).mean())
+        line_mask = cv2.dilate(
+            line_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)),
+            iterations=1,
+        )
+        coverage = float(np.any(line_mask > 0, axis=0).mean())
         support = float(details.get("support_fraction", 0.0))
         sides[name] = {
-            "coverage": coverage, "mask": stripe.copy(),
-            "rect": (0, y0 + local_y, w, 1),
+            "coverage": coverage, "mask": line_mask.copy(),
+            "rect": (0, y0, w, y1 - y0),
             "coordinate": y0 + local_y,
+            "stripe_width_px": int(details.get("stripe_width_px", 1)),
             "support_fraction": support,
             "source": details.get("selected_source", "unknown"),
         }
@@ -4015,7 +4884,8 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
     for name in found:
         x, y, rw, rh = sides[name]["rect"]
         local = mask[y:y + rh, x:x + rw]
-        local[:] = np.maximum(local, sides[name]["mask"] * 255)
+        stripe_mask = (np.asarray(sides[name]["mask"]) > 0).astype(np.uint8) * 255
+        local[:] = np.maximum(local, stripe_mask)
     removed = int(cv2.countNonZero(mask))
     if removed == 0:
         return result, {"removed": False, "reason": "empty_frame_mask", "detected_sides": found}
@@ -4030,7 +4900,11 @@ def _remove_fragment_frame_lines(panel: np.ndarray) -> Tuple[np.ndarray, dict]:
         "frame_confidence": "high",
         "removed_pixels": removed,
         "inpaint_radius_px": radius,
-        "mask_strategy": "single_adaptive_neutral_line_per_side",
+        "removed_side_stripe_widths_px": {
+            name: int(item.get("stripe_width_px", 1)) for name, item in sides.items()
+            if name in found
+        },
+        "mask_strategy": "complete_adaptive_neutral_stripe_per_side",
     }
 
 
@@ -5919,6 +6793,292 @@ def _solve_global_positions(
 
 
 
+def _apply_cycle_consistent_seam_overrides(
+    page_count: int,
+    edges: Sequence[dict],
+    panel_extent_px: Tuple[float, float],
+    log: Optional[Callable[[str], None]] = None,
+    isolated_indices: Sequence[int] = (),
+) -> List[dict]:
+    """Reject a conflicting seam-normal measurement only when an alternate path confirms it.
+
+    In dark-hatched mode physical seam guides normally own their normal axis.
+    A detected guide can nevertheless be a false or mismatched boundary. Before
+    letting a large seam/visual disagreement move a sheet, remove that single
+    edge-axis constraint and solve the remaining graph. The seam is overridden
+    only when the graph remains connected and independently predicts the visual
+    translation within a tight tolerance. This avoids trusting an isolated SIFT
+    match while allowing a closed chain of other joins to expose one bad guide.
+    """
+    overrides: List[dict] = []
+    isolated = {int(index) for index in isolated_indices}
+    stable_indices = [index for index in range(page_count) if index not in isolated]
+    stable_local = {global_index: local_index
+                    for local_index, global_index in enumerate(stable_indices)}
+    stable_count = len(stable_indices)
+    if stable_count < 3 or not edges:
+        return overrides
+
+    def axis_path_component(
+        candidate_edges: Sequence[dict], axis: int, start_node: int
+    ) -> set:
+        """Return only the axis-connected component containing start_node."""
+        adjacency: List[List[int]] = [[] for _ in range(stable_count)]
+        for item in candidate_edges:
+            weights = item.get("axis_weights")
+            weight = float(weights[axis]) if weights is not None else float(item.get("weight", 0.0))
+            if weight <= 0.0:
+                continue
+            i, j = int(item["i"]), int(item["j"])
+            if not (0 <= i < stable_count and 0 <= j < stable_count):
+                continue
+            adjacency[i].append(j)
+            adjacency[j].append(i)
+        seen = set()
+        stack = [int(start_node)]
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(neighbour for neighbour in adjacency[node] if neighbour not in seen)
+        return seen
+
+    for edge_index, edge in enumerate(edges):
+        detail = edge.get("detail", {})
+        seam = detail.get("seam_constraint")
+        visual = detail.get("visual_page_b_minus_page_a")
+        if not isinstance(seam, dict) or not seam.get("applied") or not isinstance(visual, (list, tuple)):
+            continue
+        axis = int(seam.get("axis_index", -1))
+        if axis not in (0, 1) or len(visual) <= axis:
+            continue
+        original_i, original_j = int(edge["i"]), int(edge["j"])
+        if original_i not in stable_local or original_j not in stable_local:
+            continue
+        seam_delta = float(seam.get("delta_px", edge["delta"][axis]))
+        visual_delta = float(visual[axis])
+        panel_axis_size = float(panel_extent_px[axis])
+        conflict_threshold = max(12.0, 0.01 * panel_axis_size)
+        if abs(visual_delta - seam_delta) <= conflict_threshold:
+            continue
+
+        # A local descriptor cluster alone is not enough. Require a usable
+        # translation match, then verify it against the rest of the sheet graph.
+        if int(detail.get("inliers", 0)) < 10 or float(detail.get("rms_residual_px", 999.0)) > 2.5:
+            continue
+
+        alternate_edges = []
+        for idx, other in enumerate(edges):
+            other_i, other_j = int(other["i"]), int(other["j"])
+            if other_i not in stable_local or other_j not in stable_local:
+                continue
+            clone = {
+                **other,
+                "i": stable_local[other_i],
+                "j": stable_local[other_j],
+                "delta": np.asarray(other["delta"], dtype=np.float64).copy(),
+            }
+            original_weights = other.get("axis_weights")
+            clone_weights = list(original_weights) if original_weights is not None else [
+                float(other.get("weight", 0.0)), float(other.get("weight", 0.0))
+            ]
+            if idx == edge_index:
+                clone_weights[axis] = 0.0
+            clone["axis_weights"] = clone_weights
+            alternate_edges.append(clone)
+        i, j = original_i, original_j
+        local_i, local_j = stable_local[i], stable_local[j]
+        path_nodes = axis_path_component(alternate_edges, axis, local_i)
+        if local_j not in path_nodes or len(path_nodes) < 3:
+            continue
+
+        # Solve only the alternate path component connecting these two sheets.
+        # Unrelated pages may be disconnected on Y or X without invalidating
+        # an otherwise complete cycle around this particular join.
+        ordered_nodes = sorted(path_nodes)
+        path_local = {old_index: new_index
+                      for new_index, old_index in enumerate(ordered_nodes)}
+        path_edges = [
+            {**item, "i": path_local[int(item["i"])], "j": path_local[int(item["j"])]}
+            for item in alternate_edges
+            if int(item["i"]) in path_local and int(item["j"]) in path_local
+        ]
+        try:
+            alternate_positions = _solve_global_positions(len(ordered_nodes), path_edges)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        network_delta = float(
+            alternate_positions[path_local[local_j]][axis]
+            - alternate_positions[path_local[local_i]][axis]
+        )
+        visual_error = abs(network_delta - visual_delta)
+        seam_error = abs(network_delta - seam_delta)
+        cycle_tolerance = max(5.0, 0.004 * panel_axis_size)
+        if visual_error > cycle_tolerance or seam_error < max(12.0, 2.0 * visual_error):
+            continue
+
+        diagnostic = {
+            "axis": "x" if axis == 0 else "y",
+            "sheet_a": detail.get("sheet_a"),
+            "sheet_b": detail.get("sheet_b"),
+            "physical_seam_delta_px": seam_delta,
+            "visual_match_delta_px": visual_delta,
+            "independent_network_delta_px": network_delta,
+            "difference_network_to_visual_px": visual_error,
+            "difference_network_to_seam_px": seam_error,
+            "conflict_threshold_px": conflict_threshold,
+            "cycle_tolerance_px": cycle_tolerance,
+            "alternate_path_node_indices": ordered_nodes,
+            "alternate_path_node_count": len(ordered_nodes),
+            "inliers": int(detail.get("inliers", 0)),
+            "visual_rms_residual_px": float(detail.get("rms_residual_px", 0.0)),
+            "applied": True,
+            "policy": "physical seam axis omitted; closed alternate neighbour path corroborates the visual translation",
+        }
+
+        # Leave the conflicting seam axis out of the global solve. The other
+        # path already fixes both pages, so no unrelated sheet is pulled by it.
+        edge["delta"][axis] = network_delta
+        edge["axis_weights"][axis] = 0.0
+        detail["page_b_minus_page_a"][axis] = network_delta
+        detail["axis_weights"][axis] = 0.0
+        detail["weight"] = float(max(detail["axis_weights"]))
+        sources = detail.setdefault("applied_sources", [])
+        sources[:] = [source for source in sources if source != "seam_guide_normal_axis"]
+        if "independent_network_cycle_consensus" not in sources:
+            sources.append("independent_network_cycle_consensus")
+        detail["cycle_consistency_override"] = diagnostic
+        seam["applied"] = False
+        seam["applied_as_primary_normal_measurement"] = False
+        seam["rejection_reason"] = "conflicts with a connected alternate network path that corroborates the visual translation"
+        seam["cycle_consistency_override"] = diagnostic
+        overrides.append(diagnostic)
+        _log(
+            log,
+            f"Стык листов {detail.get('sheet_a')}–{detail.get('sheet_b')}: "
+            f"физическая линия расходится с замкнутой сетью стыков на {seam_error:.1f} px; "
+            f"использовано независимое смещение {network_delta:.1f} px."
+        )
+
+    return overrides
+
+
+def _solve_global_positions_isolating_pages(
+    page_count: int,
+    edges: Sequence[dict],
+    isolated_indices: Sequence[int],
+) -> Optional[Tuple[List[Tuple[int, int]], dict]]:
+    """Solve the main sheet network first, then place crop-origin outliers.
+
+    A title sheet can have a substantially different crop origin from the
+    regular map pages. Its seam edges are useful for locating that sheet, but
+    must not pull the already-consistent network of the remaining sheets.
+    This helper supports one isolated page in a connected component: it solves
+    all non-isolated pages using their mutual edges, then estimates the
+    isolated page's X and Y independently from its links to the fixed network.
+    """
+    isolated = sorted({int(index) for index in isolated_indices})
+    if len(isolated) != 1 or isolated[0] < 0 or isolated[0] >= page_count:
+        return None
+    isolated_index = isolated[0]
+    stable_indices = [index for index in range(page_count) if index != isolated_index]
+    if len(stable_indices) < 2:
+        return None
+    stable_local = {global_index: local_index
+                    for local_index, global_index in enumerate(stable_indices)}
+
+    stable_edges = []
+    adjacency = [[] for _ in stable_indices]
+    for edge in edges:
+        i, j = int(edge["i"]), int(edge["j"])
+        if i not in stable_local or j not in stable_local:
+            continue
+        li, lj = stable_local[i], stable_local[j]
+        stable_edges.append({**edge, "i": li, "j": lj})
+        adjacency[li].append(lj)
+        adjacency[lj].append(li)
+
+    # The remaining network must be connected; otherwise its separate
+    # components have no common coordinate frame once the outlier is removed.
+    visited = set()
+    stack = [0]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        stack.extend(neighbour for neighbour in adjacency[node]
+                     if neighbour not in visited)
+    if len(visited) != len(stable_indices):
+        return None
+
+    stable_positions = _solve_global_positions(len(stable_indices), stable_edges)
+    result: List[Optional[Tuple[int, int]]] = [None] * page_count
+    for global_index, local_index in stable_local.items():
+        result[global_index] = stable_positions[local_index]
+
+    isolated_axis_diagnostics = {}
+    isolated_position = []
+    for axis in (0, 1):
+        candidates = []
+        for edge in edges:
+            i, j = int(edge["i"]), int(edge["j"])
+            if i == isolated_index and j in stable_local:
+                stable_value = float(stable_positions[stable_local[j]][axis])
+                candidate_value = stable_value - float(edge["delta"][axis])
+            elif j == isolated_index and i in stable_local:
+                stable_value = float(stable_positions[stable_local[i]][axis])
+                candidate_value = stable_value + float(edge["delta"][axis])
+            else:
+                continue
+            axis_weights = edge.get("axis_weights") or [edge.get("weight", 0.0)] * 2
+            weight_value = max(0.0, float(axis_weights[axis]))
+            if weight_value <= 0.0:
+                continue
+            candidates.append({
+                "sheet_a": edge.get("detail", {}).get("sheet_a"),
+                "sheet_b": edge.get("detail", {}).get("sheet_b"),
+                "position_px": candidate_value,
+                "weight": weight_value,
+            })
+        if not candidates:
+            return None
+
+        values = np.asarray([item["position_px"] for item in candidates], dtype=np.float64)
+        # Neighbour sheets 2 and 4 provide independent, equally important
+        # geometric estimates for the isolated first sheet. Do not let a
+        # high-confidence normal seam on one side completely suppress the
+        # tangential estimate from the other side.
+        base_weights = np.ones(len(candidates), dtype=np.float64)
+        weights = base_weights.copy()
+        estimate = float(np.mean(values))
+        for _ in range(10):
+            residual = np.abs(values - estimate)
+            huber = np.ones_like(residual)
+            large = residual > 12.0
+            huber[large] = 12.0 / np.maximum(residual[large], 1e-9)
+            weights = base_weights * huber
+            estimate = float(np.average(values, weights=weights))
+        isolated_position.append(int(round(estimate)))
+        isolated_axis_diagnostics["x" if axis == 0 else "y"] = {
+            "estimate_px": estimate,
+            "candidates": candidates,
+            "robust_weights": [float(value) for value in weights],
+        }
+
+    result[isolated_index] = (isolated_position[0], isolated_position[1])
+    diagnostic = {
+        "isolated_local_index": isolated_index,
+        "stable_local_indices": stable_indices,
+        "stable_network_size": len(stable_indices),
+        "isolated_position_px": list(result[isolated_index]),
+        "placement_axes": isolated_axis_diagnostics,
+        "policy": "solve stable sheet network first; place crop-origin outlier by equal-weight averaging of independent neighbour estimates without changing stable placements",
+    }
+    return [point for point in result if point is not None], diagnostic
+
+
 def _enforce_regular_grid_alignment(
     positions: Sequence[Tuple[int, int]],
     constraints: Sequence[dict],
@@ -6025,8 +7185,12 @@ def _estimate_layout(
     h, w = panels[0].shape[:2]
     med_cell_w = max(1.0, float(median([c.w for c in chosen_cells])))
     med_cell_h = max(1.0, float(median([c.h for c in chosen_cells])))
-    scale_x = w / med_cell_w
-    scale_y = h / med_cell_h
+    # Panel crops can differ across pages. A single narrow/false first-page
+    # crop must not define the scale for the entire sheet grid.
+    median_panel_width = float(median([panel.shape[1] for panel in panels]))
+    median_panel_height = float(median([panel.shape[0] for panel in panels]))
+    scale_x = median_panel_width / med_cell_w
+    scale_y = median_panel_height / med_cell_h
 
     feature_panels = list(registration_panels) if registration_panels is not None else list(panels)
     if len(feature_panels) != len(panels):
@@ -6041,6 +7205,16 @@ def _estimate_layout(
     origin_offsets = list(panel_origin_offsets or [(0, 0)] * len(panels))
     if len(origin_offsets) != len(panels):
         raise ValueError("Количество начальных координат областей не совпадает с числом фрагментов.")
+    panel_extent_px = (
+        float(median([panel.shape[1] for panel in panels])),
+        float(median([panel.shape[0] for panel in panels])),
+    )
+    crop_origin_outliers = (
+        _find_panel_crop_origin_outliers(
+            chosen_cells, origin_offsets, panel_extent_px=panel_extent_px
+        )
+        if calibrate_scale_from_seams else {"row_y": {}, "column_x": {}}
+    )
     fallback_panels = list(seam_fallback_panels) if seam_fallback_panels is not None else None
     if fallback_panels is not None and len(fallback_panels) != len(panels):
         raise ValueError("Количество резервных изображений краевых линий не совпадает с числом фрагментов.")
@@ -6176,12 +7350,11 @@ def _estimate_layout(
     for i, j, direction in adjacency:
         a, b = chosen_cells[i], chosen_cells[j]
         ca, cb = a.center, b.center
-        # Translate the mini-map prior into the local coordinate systems of
-        # the two cropped page panels. This includes both frame trimming and
-        # different automatic crop origins between pages.
-        panel_origin_delta = (
-            float(origin_offsets[j][0] - origin_offsets[i][0]),
-            float(origin_offsets[j][1] - origin_offsets[i][1]),
+        # Convert the mini-map prior to the local crop coordinate systems.
+        # Page-layout shifts on a single outlier sheet must not become map
+        # displacement along the row/column tangent axis.
+        panel_origin_delta, panel_origin_correction = _mini_map_panel_origin_delta(
+            i, j, direction, origin_offsets, chosen_cells, crop_origin_outliers
         )
         minimap_delta = (
             (cb[0] - ca[0]) * scale_x + panel_origin_delta[0],
@@ -6203,7 +7376,11 @@ def _estimate_layout(
         axis_size = line_panels[i].shape[1] if direction in {"left", "right"} else line_panels[i].shape[0]
         seam_constraint, seam_rejection_reason = _validate_seam_pair(
             seam_a, seam_b, minimap_delta, axis_size,
-            allow_strong_prior_disagreement=seam_first_mode,
+            # Strong paired dashed guides may be admitted even when the broad
+            # mini-map prior is exceeded. The completed neighbour network then
+            # checks parallel inter-row seams and rejects isolated false guides
+            # before the global solve. This also applies to regular/manual grids.
+            allow_strong_prior_disagreement=bool(calibrate_scale_from_seams),
         )
         seam_candidate = None
         if seam_a is not None or seam_b is not None:
@@ -6232,6 +7409,7 @@ def _estimate_layout(
         # label-block matcher is a fallback for pairs where the main drawing
         # itself did not yield a reliable full translation.
         seam_label_match = None
+        seam_label_rejected = None
         if match is None:
             seam_label_match = _estimate_seam_label_translation(
                 line_panels[i], line_panels[j], direction, opposite[direction],
@@ -6250,6 +7428,30 @@ def _estimate_layout(
                     float(trim_b_xy[0] - trim_a_xy[0]),
                     float(trim_b_xy[1] - trim_a_xy[1]),
                 ]
+                measured_axis = int(seam_label_match["measured_axis_index"])
+                axis_length = panels[i].shape[1] if measured_axis == 0 else panels[i].shape[0]
+                accepted_by_prior, prior_diagnostic = _seam_label_matches_minimap_prior(
+                    float(raw_delta[measured_axis]),
+                    float(expected_translation[measured_axis]),
+                    float(axis_length),
+                )
+                seam_label_match["mini_map_prior_check"] = prior_diagnostic
+                if not accepted_by_prior:
+                    seam_label_rejected = dict(seam_label_match)
+                    warnings.append(
+                        f"Стык листов {a.label}–{b.label}: совпадение подписи по оси "
+                        f"{'X' if measured_axis == 0 else 'Y'} отклонено — "
+                        f"расхождение с мини-схемой {prior_diagnostic['difference_from_minimap_px']:.1f} px "
+                        f"(допуск {prior_diagnostic['tolerance_px']:.1f} px)."
+                    )
+                    _log(
+                        log,
+                        f"Стык листов {a.label}–{b.label}: совпадение подписи отклонено "
+                        f"по независимой проверке мини-схемой "
+                        f"({prior_diagnostic['difference_from_minimap_px']:.1f} px; "
+                        f"допуск {prior_diagnostic['tolerance_px']:.1f} px).",
+                    )
+                    seam_label_match = None
 
         # Corner/tick evidence is detected independently of the text block.
         # If the independently measured normal-axis label offset conflicts with
@@ -6572,6 +7774,7 @@ def _estimate_layout(
                 "sheet_a": int(a.label), "sheet_b": int(b.label),
                 "neighbor_direction_from_a": direction,
                 "expected_translation_a_to_b": [float(expected_translation[0]), float(expected_translation[1])],
+                "panel_origin_correction": panel_origin_correction,
                 "visual_page_b_minus_page_a": visual_delta,
                 "page_b_minus_page_a": [float(delta[0]), float(delta[1])],
                 "weight": float(max(axis_weights)),
@@ -6581,6 +7784,7 @@ def _estimate_layout(
                 "seam_constraint": seam_constraint,
                 "seam_candidate": seam_candidate,
                 "seam_label_match": seam_label_match,
+                "seam_label_rejected": seam_label_rejected,
                 "seam_corner_match": seam_corner_match,
                 "horizontal_seam_profile_match": horizontal_profile_match,
                 "horizontal_seam_structural_match": horizontal_structural_match,
@@ -6858,6 +8062,7 @@ def _estimate_layout(
                 "sheet_a": int(a.label), "sheet_b": int(b.label),
                 "neighbor_direction_from_a": direction,
                 "expected_translation_a_to_b": [float(expected_translation[0]), float(expected_translation[1])],
+                "panel_origin_correction": panel_origin_correction,
                 "visual_page_b_minus_page_a": None,
                 "page_b_minus_page_a": [float(delta[0]), float(delta[1])],
                 "status": status,
@@ -6868,6 +8073,7 @@ def _estimate_layout(
                 "seam_constraint": seam_constraint,
                 "seam_candidate": seam_candidate,
                 "seam_label_match": seam_label_match,
+                "seam_label_rejected": seam_label_rejected,
                 "seam_corner_match": seam_corner_match,
                 "horizontal_seam_profile_match": horizontal_profile_match,
                 "horizontal_seam_structural_match": horizontal_structural_match,
@@ -6886,13 +8092,14 @@ def _estimate_layout(
         pair_details.append(detail)
         paired_indices.add((i, j))
 
-    # On red-outline plans, repeated mini-map row/column coordinates are a
-    # stronger tangential prior than a single ambiguous perpendicular tick.
+    # Repeated mini-map row/column coordinates are a stronger tangential prior
+    # than a single ambiguous perpendicular tick when the visual evidence on
+    # that particular axis is weaker than the grid-alignment constraint.
     # Apply these constraints after pairwise evidence is collected so seam
     # guides continue to own their normal axis (notably sheet 2–8's horizontal
     # seam), while regular sub-grids keep their rows and columns aligned.
     regular_grid_constraints = []
-    if calibrate_scale_from_seams:
+    if _should_apply_regular_grid_alignment(calibrate_scale_from_seams, seam_first_mode):
         regular_grid_constraints = _regular_grid_alignment_constraints(
             edges, chosen_cells, origin_offsets, weight=18.0, tolerance_ratio=0.035,
             panel_extent_px=(
@@ -6902,6 +8109,33 @@ def _estimate_layout(
         )
         if regular_grid_constraints:
             _log(log, f"Мини-схема: применено {len(regular_grid_constraints)} ограничений выравнивания регулярной сетки.")
+    elif calibrate_scale_from_seams and seam_first_mode:
+        _log(
+            log,
+            "Тёмно-штрихованная мини-схема используется только для топологии; "
+            "жёсткое выравнивание строк и столбцов пропущено, чтобы не подменять "
+            "измерения по пикселям, линиям стыка и парным засечкам."
+        )
+
+    # In regular/manual mini-maps, parallel joins between the same two rows
+    # provide an independent check against a false internal dashed line.
+    # Dark-hatched staggered maps retain their dedicated seam-first cycle policy.
+    if not seam_first_mode:
+        parallel_seam_rejections = _validate_parallel_vertical_seams(
+            edges, chosen_cells,
+            panel_extent_px=(
+                float(median([panel.shape[1] for panel in panels])),
+                float(median([panel.shape[0] for panel in panels])),
+            ),
+            log=log,
+        )
+        for item in parallel_seam_rejections:
+            warnings.append(
+                f"Стык листов {item['sheet_a']}–{item['sheet_b']}: "
+                f"физическая линия не прошла проверку по параллельным межрядным стыкам "
+                f"(расхождение {abs(item['difference_px']):.1f} px); "
+                f"использован источник {item['replacement_source']}."
+            )
 
     # Solve each edge-connected mini-map component independently. Do not add
     # synthetic links between disconnected groups: such links create enormous
@@ -6921,7 +8155,58 @@ def _estimate_layout(
                     "i": local_index[edge["i"]],
                     "j": local_index[edge["j"]],
                 })
-        local_positions = _solve_global_positions(len(component), component_edges)
+        component_outlier_globals = set()
+        if seam_first_mode:
+            component_outlier_globals.update(crop_origin_outliers.get("row_y", {}).keys())
+            component_outlier_globals.update(crop_origin_outliers.get("column_x", {}).keys())
+        component_outlier_locals = [
+            local_index[global_idx] for global_idx in component
+            if global_idx in component_outlier_globals
+        ]
+        if seam_first_mode:
+            cycle_overrides = _apply_cycle_consistent_seam_overrides(
+                len(component), component_edges,
+                panel_extent_px=(
+                    float(median([panel.shape[1] for panel in panels])),
+                    float(median([panel.shape[0] for panel in panels])),
+                ),
+                log=log,
+                isolated_indices=component_outlier_locals,
+            )
+            for override in cycle_overrides:
+                pair_prefix = f"Стык листов {override['sheet_a']}–{override['sheet_b']}: физическая линия стыковки"
+                warnings[:] = [warning for warning in warnings if not warning.startswith(pair_prefix)]
+                warnings.append(
+                    f"Стык листов {override['sheet_a']}–{override['sheet_b']}: физическая линия "
+                    f"расходится с независимым замкнутым контуром на {override['difference_network_to_seam_px']:.1f} px; "
+                    f"лист {override['sheet_b']} размещён по согласованному смещению "
+                    f"({override['independent_network_delta_px']:.1f} px), остальные листы не сдвигались этим стыком."
+                )
+        isolated_solution = _solve_global_positions_isolating_pages(
+            len(component), component_edges, component_outlier_locals
+        )
+        if isolated_solution is not None:
+            local_positions, isolation_diagnostic = isolated_solution
+            isolated_local_index = int(isolation_diagnostic["isolated_local_index"])
+            isolated_global_index = component[isolated_local_index]
+            isolated_sheet_number = int(chosen_cells[isolated_global_index].label)
+            for axis_name, axis_data in isolation_diagnostic.get("placement_axes", {}).items():
+                axis_data["aggregation"] = "equal-weight arithmetic mean of independent neighbour estimates"
+            warnings.append(
+                f"Лист {isolated_sheet_number}: обнаружено отличие начала области карты от остальных листов. "
+                "Основная сетка рассчитана без него; его положение определено как среднее "
+                "независимых оценок по соседним листам без изменения основной сетки."
+            )
+            for edge in component_edges:
+                if isolated_local_index in (int(edge["i"]), int(edge["j"])):
+                    edge["detail"]["isolated_crop_origin_sheet_fit"] = isolation_diagnostic
+            _log(
+                log,
+                f"Лист {isolated_sheet_number}: размещён отдельно относительно "
+                f"зафиксированной сети из {len(component) - 1} листов."
+            )
+        else:
+            local_positions = _solve_global_positions(len(component), component_edges)
         label_to_global = {int(cell.label): idx for idx, cell in enumerate(chosen_cells)}
         local_grid_constraints = []
         for grid_constraint in regular_grid_constraints:
@@ -6993,10 +8278,15 @@ def _estimate_layout(
                 corner["downweighted_by_robust_global_solver"] = True
                 corner["applied_in_final_global_solution"] = False
         seam_constraint = edge["detail"].get("seam_constraint")
-        if seam_constraint and seam_constraint.get("applied"):
+        if seam_constraint:
             axis = int(seam_constraint.get("axis_index", -1))
             if axis in (0, 1):
-                seam_constraint["global_residual_on_measured_axis_px"] = float(residual[axis])
+                # Compare the solved placement with the originally detected
+                # physical guide even when a cycle-consistent alternate path
+                # intentionally superseded that guide.
+                seam_constraint["global_residual_on_measured_axis_px"] = float(
+                    actual[axis] - float(seam_constraint.get("delta_px", observed[axis]))
+                )
 
     if len(components) > 1:
         groups_text = "; ".join("листы " + ", ".join(chosen_cells[i].label for i in group) for group in components)
@@ -7006,6 +8296,176 @@ def _estimate_layout(
         )
 
     return positions, float(scale_x), float(scale_y), pair_details, warnings
+
+
+def _validate_parallel_vertical_seams(
+    edges: Sequence[dict],
+    chosen_cells: Sequence[SheetBox],
+    panel_extent_px: Tuple[float, float],
+    log: Optional[Callable[[str], None]] = None,
+) -> List[dict]:
+    """Reject an isolated wrong physical seam among equivalent inter-row joins.
+
+    For a regular non-hatched mini-map, vertical neighbours in the same pair of
+    rows should have the same normal-axis page displacement after crop-origin
+    correction. A median/MAD consensus across at least three accepted physical
+    seams exposes a locally detected internal dashed line without weakening the
+    dashed-before-frame rule for otherwise consistent candidates.
+
+    When a physical seam is rejected, a same-axis horizontal-label measurement
+    may replace it only if it independently agrees with the mini-map prior.
+    A reliable full-image translation is the next fallback; otherwise the edge
+    returns to the low-weight mini-map prior and is resolved by the rest of the
+    sheet network.
+    """
+    if len(chosen_cells) < 3 or not edges:
+        return []
+
+    rows, _ = _group_minimap_rows(list(chosen_cells))
+    row_by_cell_id = {
+        id(cell): row_index
+        for row_index, row in enumerate(rows)
+        for cell in row
+    }
+    groups: dict = {}
+    for edge_index, edge in enumerate(edges):
+        detail = edge.get("detail", {})
+        seam = detail.get("seam_constraint")
+        if not isinstance(seam, dict) or not seam.get("applied"):
+            continue
+        if int(seam.get("axis_index", -1)) != 1:
+            continue
+        i, j = int(edge["i"]), int(edge["j"])
+        if not (0 <= i < len(chosen_cells) and 0 <= j < len(chosen_cells)):
+            continue
+        row_i = row_by_cell_id.get(id(chosen_cells[i]))
+        row_j = row_by_cell_id.get(id(chosen_cells[j]))
+        if row_i is None or row_j is None or abs(row_i - row_j) != 1:
+            continue
+        # Normalize every candidate to the upper-row -> lower-row direction.
+        orientation = 1.0 if row_i < row_j else -1.0
+        key = (min(row_i, row_j), max(row_i, row_j))
+        groups.setdefault(key, []).append((
+            edge_index, orientation,
+            orientation * float(seam.get("delta_px", edge["delta"][1])),
+        ))
+
+    rejected = []
+    axis_size = float(panel_extent_px[1])
+    for row_pair, members in groups.items():
+        # Fewer than three independent columns cannot distinguish one bad
+        # physical measurement from a genuine change in row displacement.
+        if len(members) < 3:
+            continue
+        values = np.asarray([item[2] for item in members], dtype=np.float64)
+        centre = float(np.median(values))
+        mad = float(np.median(np.abs(values - centre)))
+        tolerance = max(18.0, 0.01 * axis_size, 4.5 * 1.4826 * mad)
+
+        for edge_index, orientation, normalized_value in members:
+            difference = float(normalized_value - centre)
+            if abs(difference) <= tolerance:
+                continue
+
+            edge = edges[edge_index]
+            detail = edge.get("detail", {})
+            seam = detail["seam_constraint"]
+            prior = -float(detail.get("expected_translation_a_to_b", [0.0, 0.0])[1])
+            strict_prior_tolerance = max(18.0, 0.01 * axis_size, 0.015 * abs(prior))
+            replacement = prior
+            replacement_weight = 0.20
+            replacement_source = "mini_map_network_fallback"
+
+            label_match = detail.get("seam_label_match")
+            if isinstance(label_match, dict):
+                measured_axis = int(label_match.get("measured_axis_index", -1))
+                raw_delta = label_match.get("raw_sift_delta_diagnostic_only")
+                prior_check = label_match.get("mini_map_prior_check") or {}
+                if (measured_axis == 1 and isinstance(raw_delta, (list, tuple))
+                        and len(raw_delta) > 1 and bool(prior_check.get("accepted"))):
+                    candidate = float(raw_delta[1])
+                    if abs(candidate - prior) <= strict_prior_tolerance:
+                        replacement = candidate
+                        confidence = float(label_match.get("confidence", 0.0))
+                        replacement_weight = float(np.clip(
+                            7.0 + 4.0 * confidence, 7.0, 11.0
+                        ))
+                        replacement_source = "horizontal_labels_y"
+                        label_match["applied"] = True
+                        label_match["applied_axes"] = ["y"]
+                        label_match["used_as_boundary_validation_only"] = False
+
+            if replacement_source == "mini_map_network_fallback":
+                visual = detail.get("visual_page_b_minus_page_a")
+                inliers = int(detail.get("inliers", 0))
+                rms = float(detail.get("rms_residual_px", 999.0))
+                if (isinstance(visual, (list, tuple)) and len(visual) > 1
+                        and inliers >= 10 and rms <= 2.5
+                        and abs(float(visual[1]) - prior) <= strict_prior_tolerance):
+                    replacement = float(visual[1])
+                    confidence = float(detail.get("confidence", 0.0))
+                    replacement_weight = max(
+                        0.5, math.sqrt(inliers) * math.sqrt(max(0.05, confidence))
+                    )
+                    replacement_source = "shared_pixel_registration"
+
+            edge_delta = list(np.asarray(edge.get("delta", [0.0, 0.0]), dtype=np.float64))
+            edge_delta[1] = float(replacement)
+            edge["delta"] = edge_delta
+            axis_weights = list(edge.get("axis_weights") or [0.2, 0.2])
+            axis_weights[1] = float(replacement_weight)
+            edge["axis_weights"] = axis_weights
+
+            detail["page_b_minus_page_a"] = list(edge_delta)
+            detail["axis_weights"] = list(axis_weights)
+            detail["weight"] = float(max(axis_weights))
+            sources = detail.setdefault("applied_sources", [])
+            sources[:] = [source for source in sources if source not in {
+                "seam_guide_normal_axis", "horizontal_labels_y"
+            }]
+            if replacement_source not in sources:
+                sources.append(replacement_source)
+
+            seam["applied"] = False
+            seam["applied_as_primary_normal_measurement"] = False
+            seam["rejection_reason"] = (
+                "physical line conflicts with the robust consensus of parallel "
+                "inter-row seams"
+            )
+            seam["parallel_row_consensus"] = {
+                "row_pair": [int(row_pair[0]), int(row_pair[1])],
+                "consensus_delta_upper_to_lower_px": centre,
+                "measured_delta_upper_to_lower_px": normalized_value,
+                "difference_px": difference,
+                "tolerance_px": tolerance,
+                "member_count": len(members),
+                "median_absolute_deviation_px": mad,
+                "replacement_delta_page_b_minus_page_a_px": float(replacement),
+                "replacement_source": replacement_source,
+                "applied": True,
+            }
+            candidate = detail.get("seam_candidate")
+            if isinstance(candidate, dict):
+                candidate["accepted"] = False
+                candidate["rejection_reason"] = seam["rejection_reason"]
+                candidate["parallel_row_consensus"] = seam["parallel_row_consensus"]
+            diagnostic = {
+                "sheet_a": detail.get("sheet_a"),
+                "sheet_b": detail.get("sheet_b"),
+                **seam["parallel_row_consensus"],
+            }
+            detail["parallel_seam_validation"] = diagnostic
+            rejected.append(diagnostic)
+            message = (
+                f"Стык листов {diagnostic['sheet_a']}–{diagnostic['sheet_b']}: "
+                f"физическая линия отклонена по согласованности межрядных стыков "
+                f"(отклонение {abs(difference):.1f} px, допуск {tolerance:.1f} px); "
+                f"использован источник {replacement_source}."
+            )
+            _log(log, message)
+
+    return rejected
+
 
 def _merge_foreground(canvas: np.ndarray, x: int, y: int, panel: np.ndarray) -> None:
     """Overlay linework while treating white page background as transparent."""
@@ -7141,6 +8601,43 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
         if crop_rect is None:
             common_auto_rects, common_auto_diagnostics = detect_common_map_panel(images, log=log)
         local_auto_detections = [detect_map_panel(img) for img in images] if crop_rect is None else []
+        # Keep the original detector output for the report. The processing
+        # rectangles may be replaced by a safe full-page fallback below.
+        local_detection_diagnostics = list(local_auto_detections)
+        if crop_rect is None:
+            if common_auto_rects is not None:
+                common_auto_diagnostics["fallback_policy"] = "cross_page_consensus"
+            elif _should_use_full_page_crop_fallback(common_auto_rects, local_auto_detections):
+                partial_pages = [
+                    int(page_numbers[index])
+                    for index, item in enumerate(local_auto_detections) if bool(item[4])
+                ]
+                common_auto_diagnostics["fallback_policy"] = (
+                    "full_page_all_due_to_partial_detection_without_consensus"
+                )
+                common_auto_diagnostics["partial_local_detection_pages"] = partial_pages
+                _log(
+                    log,
+                    "Общая рамка основного поля не подтверждена, а локальное обнаружение "
+                    f"сработало только на страницах {partial_pages}. Чтобы не обрезать "
+                    "часть листов и не смешивать разные масштабы, для всех страниц "
+                    "используется полная область."
+                )
+                local_auto_detections = [
+                    (0, 0, int(img.shape[1]), int(img.shape[0]), False)
+                    for img in images
+                ]
+            elif local_auto_detections and all(bool(item[4]) for item in local_auto_detections):
+                common_auto_diagnostics["fallback_policy"] = "all_pages_local_detection"
+            else:
+                common_auto_diagnostics["fallback_policy"] = "all_pages_full_page_no_local_detection"
+                # A detector's coarse fallback rectangle is not a confirmed
+                # common viewport. Keep every page in its original full-page
+                # coordinate frame instead of accepting page-specific trims.
+                local_auto_detections = [
+                    (0, 0, int(img.shape[1]), int(img.shape[0]), False)
+                    for img in images
+                ]
 
         for idx, (n, img) in enumerate(zip(page_numbers, images)):
             if crop_rect is not None:
@@ -7202,9 +8699,22 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             # The trimmed copy is still used for pixel registration and output.
             raw_panel = img[y0:y1, x0:x1].copy()
             seam_panels.append(raw_panel)
-            panel, trim = _trim_edge_frame_lines(
-                raw_panel.copy(), max_scan=max(14, int(min(raw_panel.shape[:2]) * 0.06))
+            uniform_full_page_fallback = (
+                crop_rect is None and common_auto_diagnostics.get("fallback_policy") in {
+                    "full_page_all_due_to_partial_detection_without_consensus",
+                    "all_pages_full_page_no_local_detection",
+                }
             )
+            if uniform_full_page_fallback:
+                # The full page is the common coordinate frame. Trimming
+                # page-specific border rules here creates artificial X/Y crop
+                # offsets (e.g. the sheet-3 +94/+85 px shift in the 66-74 test).
+                # Frame/seam removal is a separate, optional cleanup pass.
+                panel, trim = raw_panel.copy(), (0, 0, 0, 0)
+            else:
+                panel, trim = _trim_edge_frame_lines(
+                    raw_panel.copy(), max_scan=max(14, int(min(raw_panel.shape[:2]) * 0.06))
+                )
             trim_left, trim_top, trim_right, trim_bottom = trim
             panel_trim_offsets.append((int(trim_left), int(trim_top)))
             x0 += trim_left
@@ -7252,11 +8762,14 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             panels, chosen_cells, log=log,
             seam_panels=seam_panels if use_page_minimap_geometry else panels,
             panel_trim_offsets=panel_trim_offsets if use_page_minimap_geometry else None,
-            calibrate_scale_from_seams=use_page_minimap_geometry,
+            calibrate_scale_from_seams=True,
             registration_panels=registration_panels,
             panel_origin_offsets=[(int(rect[0]), int(rect[1])) for rect in panel_rects],
             seam_fallback_panels=images if use_page_minimap_geometry else None,
-            seam_first_mode=(minimap_method == "dark_hatched_staggered_grid"),
+            seam_first_mode=minimap_method in {
+                "dark_hatched_staggered_grid",
+                "dark_hatched_nine_cell_grid_template",
+            },
         )
         # Distinguish local pairwise measurements from the final globally
         # reconciled placement. Bridge pairs (2-3, 2-9, 8-9 in the supplied
@@ -7306,7 +8819,17 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             warnings.append("Общая рамка по страницам не подтверждена; использовано индивидуальное определение рамок. Проверьте диагностическую раскладку.")
         if not all(panel_found):
             missing_pages = [str(page_numbers[i]) for i, ok in enumerate(panel_found) if not ok]
-            warnings.append("Для страниц " + ", ".join(missing_pages) + " не найдена рамка основного поля; использована полная область изображения.")
+            if common_auto_diagnostics.get("fallback_policy") == "full_page_all_due_to_partial_detection_without_consensus":
+                warnings.append(
+                    "Локальное определение рамки удалось только на части страниц, "
+                    "общая рамка не подтверждена; во избежание сильной обрезки "
+                    "для всех страниц использована полная область изображения."
+                )
+            else:
+                warnings.append(
+                    "Для страниц " + ", ".join(missing_pages) +
+                    " не найдена рамка основного поля; использована полная область изображения."
+                )
 
         # Optional cleanup of printed seam guides, nearby labels, and confirmed
         # rectangular fragment frames.
@@ -7321,12 +8844,12 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             for pair in pairwise_matches:
                 seam_pair = pair.get("seam_candidate") or {}
                 direction = pair.get("neighbor_direction_from_a")
-                # Cleanup is deliberately stricter than registration: a line
-                # is removable only when the seam detector confirmed matching
-                # candidates on BOTH neighbouring pages and validated their
-                # offset against the mini-map.  Never synthesize a text-only
-                # edge candidate from topology alone.
-                if not seam_pair.get("accepted"):
+                # A line can be safe to erase even when its translation is
+                # rejected by the mini-map / global seam network. In that case
+                # require strong dashed evidence on BOTH pages. This cleanup-only
+                # path never contributes an alignment constraint.
+                cleanup_allowed, cleanup_reason = _is_confirmed_seam_cleanup_pair(seam_pair)
+                if not cleanup_allowed:
                     continue
                 candidate_a = seam_pair.get("candidate_a")
                 candidate_b = seam_pair.get("candidate_b")
@@ -7337,10 +8860,11 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                     (int(pair["j"]), side_b, candidate_b),
                 ):
                     if (candidate and candidate.get("axis") in {"x", "y"}
-                            and float(candidate.get("score", 0.0)) >= 0.30
-                            and float(candidate.get("run_fraction", 0.0)) >= 0.25):
+                            and float(candidate.get("score", 0.0)) >= 0.30):
                         confirmed_candidate = dict(candidate)
                         confirmed_candidate["pair_confirmed"] = True
+                        confirmed_candidate["cleanup_confirmation_reason"] = cleanup_reason
+                        confirmed_candidate["alignment_seam_pair_accepted"] = bool(seam_pair.get("accepted"))
                         candidates_by_page[page_idx].append(confirmed_candidate)
 
             for page_idx, candidates in candidates_by_page.items():
@@ -7587,22 +9111,25 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "scale_allowed": False,
                 "rotation_allowed": False,
                 "deformation_allowed": False,
-                "global_optimization": "axis-weighted robust least squares (Huber reweighting), followed by exact crop-origin-corrected mini-map row/column alignment constraints",
+                "global_optimization": (
+                    "axis-weighted robust least squares (Huber reweighting); dark-hatched mode does not impose exact mini-map row/column equalities"
+                    if minimap_method == "dark_hatched_staggered_grid" else
+                    "axis-weighted robust least squares (Huber reweighting), followed by exact crop-origin-corrected mini-map row/column alignment constraints"
+                ),
                 "mini_map_role": (
-                    "sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes"
+                    "sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes; per-page index diagrams are masked when detected"
                     if use_page_minimap_geometry else
-                    "sheet adjacency, seam-side selection, and weak prior for unconstrained axes"
+                    "manually marked sheet adjacency, seam-side selection, and calibrated prior for unconstrained axes"
                 ),
                 "mini_map_registration_masking": (
                     "each page's detected index diagram is masked from pixel registration"
                     if registration_panels is not None else "not applied"
                 ),
                 "seam_scale_calibration": (
-                    "robust median of paired seam-line offsets per axis"
-                    if use_page_minimap_geometry else "page-crop dimensions"
+                    "robust median of paired seam-line offsets per axis for both automatic and manually marked mini-maps"
                 ),
                 "seam_line_role": (
-                    "dark-hatched mode: confirmed paired physical boundaries override the non-metric mini-map prior on the normal axis and enter the global robust graph solve; other modes retain the legacy visual-match and mini-map sanity policy; dashed guide takes precedence over solid frame"
+                    "dark-hatched mode: confirmed paired physical boundaries normally own the normal axis; a conflicting guide is overridden only when a connected alternate neighbour path independently corroborates the visual translation; dashed guide takes precedence over solid frame"
                     if minimap_method == "dark_hatched_staggered_grid" else
                     "side-specific boundary priority: use a confirmed dashed seam guide when present; otherwise use the continuous solid outer frame; allow dashed+frame pairs; retry weak DOWN-side candidates on the source page if the viewport crop clipped the guide; paired-page continuity and mini-map normal-axis sanity checks remain mandatory; accepted seam constrains only the normal axis"
                 ),
@@ -7616,14 +9143,15 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "seam_label_feature_matching": "SIFT features are matched in paired edge bands; horizontal labels constrain only Y, vertical labels constrain only X; when a confirmed dashed guide or solid frame measures the same normal axis, the physical boundary has priority and the label is diagnostic only",
                 "seam_corner_role": "short perpendicular ticks remain a fallback for the tangential axis when paired object-boundary geometry is unavailable; isolated corner-tick estimates are superseded by repeated mini-map row/column alignment when inconsistent",
                 "frame_tick_alignment_role": "the detached short tick on sheet 3 is diagnostic only unless its measured Y translation agrees with the calibrated mini-map bridge within a strict tolerance; conflicting isolated ticks are rejected and the mini-map/global grid remains the fallback",
-            "regular_grid_alignment_role": "on automatically detected per-page mini-maps, repeated cell coordinates define common rows and columns; the tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement",
+            "regular_grid_alignment_role": (
+                    "dark-hatched mode: mini-map cell coordinates define adjacency only; no hard row/column equalities are imposed, and tangential offsets come from measured pixels, paired corners or weak fallback priors"
+                    if minimap_method == "dark_hatched_staggered_grid" else
+                    "on non-dark-hatched grids, including manually marked mini-maps, repeated cell coordinates define common rows and columns; tangential alignment is enforced after crop-origin correction and does not override a confirmed seam-normal measurement"
+                ),
                 "object_boundary_role": "on horizontal seams, two parallel blue-marker-anchored red object-boundary contours are fitted and extrapolated to the seam; both boundary translations must agree before they constrain X",
                 "seam_pairing_role": "neighbor page IDs and edge direction come from the numbered mini-map cells; labels are matched visually as a local 2-D signature, without OCR",
                 "visual_match_role": (
-                    "refines both axes where shared image pixels are available; for the red-outline mode, "
-                    "low-confidence matches are rejected and the per-page mini-map is masked from registration"
-                    if use_page_minimap_geometry else
-                    "refines both translation axes where shared image pixels are available"
+                    "refines both axes where shared image pixels are available; low-confidence matches are rejected when seam calibration is active, and detected per-page mini-maps are masked from registration"
                 ),
                 "manual_adjustment_role": "not part of this release; low-confidence fallback remains explicitly reported",
                 "manual_crop_role": "optional approximate reference-page region; final offsets refined from overlapping pixels",
@@ -7639,9 +9167,13 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 ],
                 "halo_fraction": 0.03 if crop_rect is None else None,
                 "cross_page_consensus": common_auto_diagnostics if crop_rect is None else None,
+                "fallback_policy": (
+                    common_auto_diagnostics.get("fallback_policy", "not_used")
+                    if crop_rect is None else "user_defined_crop"
+                ),
                 "local_detection_rects": [
                     {"pdf_page": int(page_numbers[i]), "rect": list(d[:4]), "found": bool(d[4])}
-                    for i, d in enumerate(local_auto_detections)
+                    for i, d in enumerate(local_detection_diagnostics)
                 ] if crop_rect is None else None,
             },
             "pages": [

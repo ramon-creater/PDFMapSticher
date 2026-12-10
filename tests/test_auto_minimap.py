@@ -34,14 +34,10 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
             "PPT_testpdf-41-49.pdf", 9, [0, 2, 1, 3, 4, 5, 6, 7, 8]
         )
 
-    def test_partial_range_maps_selected_pages_within_full_nine_cell_minimap(self):
+    def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
-        result = auto_detect_minimap_mapping(str(pdf), 2, 5, dpi=200)
-        self.assertEqual(len(result["sheet_cells"]), 4)
-        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3, 4])
-        self.assertEqual([cell[4] for cell in result["sheet_cells"]], [1, 2, 3, 4])
-        self.assertEqual(len(set(result["active_cell_indices"])), 4)
-        self.assertGreaterEqual(result["confidence"]["minimum_template_match"], 0.45)
+        with self.assertRaises(ValueError):
+            auto_detect_minimap_mapping(str(pdf), 2, 5, dpi=200)
 
 
 if __name__ == "__main__":

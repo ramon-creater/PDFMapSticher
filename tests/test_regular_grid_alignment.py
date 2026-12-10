@@ -70,11 +70,22 @@ class RegularGridAlignmentTests(unittest.TestCase):
 
     def test_second_grid_row_alignment_corrects_single_tick_outlier(self):
         edge = self._edge(4, 5, [819.0, -164.85], [16.0, 9.7], corner_axis=1)
-        _regular_grid_alignment_constraints([edge], self.cells, self.origins)
-        # Both cells are on the same mini-map row, but their panel crop origins
-        # differ by -144 px.  That is the expected local-panel translation.
-        self.assertAlmostEqual(edge["delta"][1], -144.0, places=6)
+        constraints = _regular_grid_alignment_constraints([edge], self.cells, self.origins)
+        # Sheet 6 is the one crop-origin outlier in the 6/7/8 row. Its
+        # tangential crop delta is therefore suppressed; the mini-map row
+        # alignment replaces the spurious corner/tick translation with zero.
+        self.assertAlmostEqual(edge["delta"][1], 0.0, places=6)
         self.assertEqual(edge["axis_weights"][0], 16.0)  # seam-normal X preserved
+        self.assertEqual(edge["axis_weights"][1], 18.0)
+        check = edge["detail"]["regular_grid_alignment_check"]
+        self.assertTrue(check["applied"])
+        self.assertEqual(check["outlier_sheets"], ["6"])
+        self.assertTrue(check["crop_origin_delta_suppressed"])
+        self.assertEqual(check["source_crop_origin_delta_px"], -144.0)
+        self.assertFalse(edge["detail"]["seam_corner_match"]["applied"])
+        self.assertTrue(edge["detail"]["seam_corner_match"]["superseded_by_regular_grid_alignment"])
+        self.assertEqual(len(constraints), 1)
+        self.assertEqual(constraints[0]["delta_px"], 0.0)
 
     def test_sheet_2_to_8_keeps_horizontal_seam_y_and_aligns_column_x(self):
         edge = self._edge(0, 6, [-4.5, 987.0], [9.4, 13.0], corner_axis=0)
@@ -134,11 +145,10 @@ class RegularGridAlignmentTests(unittest.TestCase):
 
 
     def test_single_page_panel_origin_outlier_does_not_push_sheet_8_down(self):
-        # The 21-sheet PDF has a stable 6-7-8-9-10 mini-map row.  Page 8's
-        # automatic viewport starts 15 px lower than the four neighbouring
-        # pages, while the two confirmed vertical seam measurements support
-        # its Y placement.  The isolated crop-origin shift must not become a
-        # hard row-alignment translation.
+        # The 21-sheet PDF has a stable 6-7-8-9-10 mini-map row. Page 8's
+        # automatic viewport starts 15 px lower than the neighbours and is
+        # classified as a single crop-origin outlier. Its tangential Y crop
+        # delta is suppressed on both adjacent links; seam-normal X is retained.
         cells = [
             SheetBox(0, 0, 28, 29, "6"),
             SheetBox(28, 0, 28, 29, "7"),
@@ -161,22 +171,45 @@ class RegularGridAlignmentTests(unittest.TestCase):
         # and perpendicular ticks rather than the isolated crop detector.
         self.assertAlmostEqual(edges[0]["delta"][1], -1.0, places=6)
         self.assertAlmostEqual(edges[3]["delta"][1], -1.0, places=6)
-        self.assertAlmostEqual(edges[1]["delta"][1], 11.28, places=6)
-        self.assertAlmostEqual(edges[2]["delta"][1], 2.31, places=6)
-        self.assertFalse(edges[1]["detail"]["regular_grid_alignment_check"]["applied"])
-        self.assertFalse(edges[2]["detail"]["regular_grid_alignment_check"]["applied"])
-        self.assertIn("8", edges[1]["detail"]["regular_grid_alignment_check"]["outlier_sheets"])
-        self.assertEqual(edges[1]["detail"]["seam_corner_match"]["applied"], True)
-        self.assertEqual(edges[2]["detail"]["seam_corner_match"]["applied"], True)
-        self.assertEqual(len(constraints), 2)
+        self.assertAlmostEqual(edges[1]["delta"][1], 0.0, places=6)
+        self.assertAlmostEqual(edges[2]["delta"][1], 0.0, places=6)
+        for edge in (edges[1], edges[2]):
+            check = edge["detail"]["regular_grid_alignment_check"]
+            self.assertTrue(check["applied"])
+            self.assertEqual(check["outlier_sheets"], ["8"])
+            self.assertTrue(check["crop_origin_delta_suppressed"])
+            self.assertFalse(edge["detail"]["seam_corner_match"]["applied"])
+            self.assertTrue(edge["detail"]["seam_corner_match"]["superseded_by_regular_grid_alignment"])
+            self.assertEqual(edge["axis_weights"][0], 16.0)
+            self.assertEqual(edge["axis_weights"][1], 18.0)
+        self.assertEqual(len(constraints), 4)
 
-    def test_accepted_full_visual_match_is_not_overridden(self):
+    def test_visual_match_priority_is_evaluated_per_axis(self):
         edge = self._edge(2, 3, [818.0, 18.3], [15.0, 9.6], corner_axis=1)
+        edge["detail"]["visual_page_b_minus_page_a"] = [818.0, 18.0]
+        _regular_grid_alignment_constraints([edge], self.cells, self.origins)
+        # The X visual estimate is preserved. Its weaker Y evidence does not
+        # block the independent mini-map row constraint on Y.
+        self.assertAlmostEqual(edge["delta"][0], 818.0, places=6)
+        self.assertAlmostEqual(edge["delta"][1], -3.0, places=6)
+        constraint = edge["detail"]["regular_grid_alignment_constraint"]
+        self.assertEqual(constraint["axis"], "y")
+        self.assertEqual(constraint["previous_delta_px"], 18.3)
+        self.assertEqual(edge["axis_weights"][0], 15.0)
+        self.assertEqual(edge["axis_weights"][1], 18.0)
+        self.assertFalse(edge["detail"]["seam_corner_match"]["applied"])
+        self.assertTrue(edge["detail"]["seam_corner_match"]["superseded_by_regular_grid_alignment"])
+
+    def test_strong_visual_evidence_on_row_axis_is_not_overridden(self):
+        edge = self._edge(2, 3, [818.0, 18.3], [15.0, 20.0], corner_axis=1)
         edge["detail"]["visual_page_b_minus_page_a"] = [818.0, 18.0]
         original = list(edge["delta"])
         _regular_grid_alignment_constraints([edge], self.cells, self.origins)
         self.assertEqual(edge["delta"], original)
-        self.assertFalse(edge["detail"]["regular_grid_alignment_check"]["applied"])
+        check = edge["detail"]["regular_grid_alignment_check"]
+        self.assertFalse(check["applied"])
+        self.assertEqual(check["axis"], "y")
+        self.assertEqual(check["reason"], "visual registration has stronger evidence on the row-alignment axis")
 
 
 if __name__ == "__main__":

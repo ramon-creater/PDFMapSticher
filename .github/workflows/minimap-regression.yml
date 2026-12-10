@@ -1,0 +1,42 @@
+name: Minimap regression - 9 page PDF
+
+on:
+  push:
+    branches:
+      - bugfix/auto-minimap-sheet-1
+    paths:
+      - "stitcher_core.py"
+      - "tests/**"
+      - "examples/run_sample_46a60760.py"
+      - ".github/workflows/minimap-regression.yml"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Test partial minimap observations
+        run: python -m unittest discover -s tests -p "test_partial_dark_hatched_minimap.py" -v
+      - name: Run real nine-page PDF recognition and assembly
+        run: python examples/run_sample_46a60760.py
+      - name: Upload stitched image and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimap-regression-46a60760
+          path: test-output/46a60760/
+          if-no-files-found: warn
+          retention-days: 14
