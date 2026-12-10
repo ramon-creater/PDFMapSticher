@@ -8766,7 +8766,10 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
             registration_panels=registration_panels,
             panel_origin_offsets=[(int(rect[0]), int(rect[1])) for rect in panel_rects],
             seam_fallback_panels=images if use_page_minimap_geometry else None,
-            seam_first_mode=(minimap_method == "dark_hatched_staggered_grid"),
+            seam_first_mode=minimap_method in {
+                "dark_hatched_staggered_grid",
+                "dark_hatched_nine_cell_grid_template",
+            },
         )
         # Distinguish local pairwise measurements from the final globally
         # reconciled placement. Bridge pairs (2-3, 2-9, 8-9 in the supplied
