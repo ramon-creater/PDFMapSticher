@@ -1689,26 +1689,47 @@ def _auto_detect_nine_cell_dark_grid_mapping(
     # Subtracting each cell's own cross-page median isolates the moving hatch.
     baselines = np.median(density_matrix, axis=0)
     activity = density_matrix - baselines[None, :]
-    active_indices = np.argmax(activity, axis=1).astype(int)
-    best_scores = activity[np.arange(9), active_indices]
+    local_active_indices = np.argmax(activity, axis=1).astype(int)
+    local_best_scores = activity[np.arange(9), local_active_indices]
     second_scores = np.asarray([
         np.partition(row, -2)[-2] for row in activity
     ], dtype=np.float64)
+    local_margins = local_best_scores - second_scores
+    local_ratios = local_best_scores / np.maximum(second_scores, 0.015)
+
+    global_assignment = _assign_hatched_cells_globally(
+        density_matrix, cross_page_baseline=True
+    )
+    if global_assignment is None:
+        _log(log, "Девятиячеечная мини-схема: не удалось построить глобальное сопоставление.")
+        return None
+    active_indices = np.asarray(
+        global_assignment["assigned_indices"], dtype=int
+    )
+    best_scores = np.asarray(
+        global_assignment["assigned_activity"], dtype=np.float64
+    )
     margins = best_scores - second_scores
     ratios = best_scores / np.maximum(second_scores, 0.015)
+    min_match_score = float(min(match.score for match in matches))
 
-    if set(active_indices.tolist()) != set(range(9)):
-        _log(
-            log,
-            "Девятиячеечная мини-схема: штриховка не дала взаимно-однозначного "
-            "сопоставления девяти страниц с девятью ячейками.",
-        )
-        return None
+    _log(
+        log,
+        "Девятиячеечная мини-схема: совпадения шаблона="
+        + ",".join(f"{match.score:.3f}" for match in matches)
+        + "; локальные ячейки="
+        + ",".join(str(value + 1) for value in local_active_indices)
+        + "; глобальные ячейки="
+        + ",".join(str(value + 1) for value in active_indices)
+        + "; минимальная активность="
+        + f"{float(best_scores.min()):.4f}; "
+        + f"минимальная доля={float(global_assignment['minimum_assignment_share']):.3f}.",
+    )
+
     if (
-        float(min(match.score for match in matches)) < 0.42
-        or float(best_scores.min()) < 0.04
-        or float(margins.min()) < 0.025
-        or float(ratios.min()) < 1.60
+        min_match_score < 0.42
+        or not global_assignment.get("confidence", False)
+        or set(active_indices.tolist()) != set(range(9))
     ):
         _log(
             log,
@@ -1759,6 +1780,7 @@ def _auto_detect_nine_cell_dark_grid_mapping(
         "page_sheet_numbers": list(range(1, 10)),
         "minimap_cell_count": 9,
         "active_cell_indices": active_indices.tolist(),
+        "local_active_cell_indices": local_active_indices.tolist(),
         "grid_row_counts": [5, 4],
         "probe_dpi": probe_dpi,
         "template_match_scores": [
@@ -1775,6 +1797,8 @@ def _auto_detect_nine_cell_dark_grid_mapping(
             "minimum_active_cell_score": min_activity,
             "minimum_active_cell_margin": min_margin,
             "minimum_active_cell_ratio": min_ratio,
+            "minimum_global_assignment_share": float(global_assignment["minimum_assignment_share"]),
+            "global_assignment_confident": bool(global_assignment["confidence"]),
             "grid_cell_count": 9,
             "grid_row_count": 2,
             "global_one_to_one_assignment": True,
