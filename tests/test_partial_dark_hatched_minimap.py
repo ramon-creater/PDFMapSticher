@@ -51,11 +51,9 @@ class PartialDarkHatchedMinimapTests(unittest.TestCase):
         # Each page contains only one 2x2 window of the 3x3 minimap. Across
         # pages every physical cell is observed repeatedly, while the active
         # hatch moves to a different cell on every page.
-        windows = [
-            [0, 1, 3, 4], [1, 2, 4, 5], [0, 1, 3, 4],
-            [3, 4, 6, 7], [4, 5, 7, 8], [3, 4, 6, 7],
-            [0, 1, 3, 4], [1, 2, 4, 5], [4, 5, 7, 8],
-        ]
+        top_two_rows = [0, 1, 2, 3, 4, 5]
+        bottom_two_rows = [3, 4, 5, 6, 7, 8]
+        windows = [top_two_rows] * 5 + [bottom_two_rows] * 4
         pages = [
             self._page_with_partial_grid(active_index=index, visible_indices=window)
             for index, window in enumerate(windows)
