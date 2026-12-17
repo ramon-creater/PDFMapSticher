@@ -85,6 +85,23 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         self.assertEqual(result["page_sheet_numbers"], [1, 2])
         self.assertEqual([item[4] for item in result["sheet_cells"]], [1, 2])
 
+
+    def test_selected_roi_assistance_reuses_real_document_geometry(self):
+        pdf = ROOT / "examples" / "1767-ПП-19-22.pdf"
+        baseline = auto_detect_minimap_mapping(str(pdf), 1, 4, dpi=200)
+        assisted = auto_detect_minimap_mapping(
+            str(pdf), 1, 4, dpi=200,
+            manual_minimap_rect=baseline["mini_rect"],
+        )
+
+        self.assertTrue(assisted["manual_roi_assisted"])
+        self.assertEqual(assisted["page_sheet_numbers"], [1, 2, 3, 4])
+        self.assertEqual(
+            assisted["active_cell_indices"],
+            baseline["active_cell_indices"],
+        )
+        self.assertEqual(len(assisted["sheet_cells"]), 4)
+
     def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
         with self.assertRaises(ValueError):
