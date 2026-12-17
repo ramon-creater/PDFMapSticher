@@ -105,6 +105,52 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         self.assertTrue(assignment["confidence"])
         self.assertEqual(assignment["assigned_indices"], active_indices)
 
+    def test_assisted_pipeline_recovers_missing_first_page_cell_and_uses_page_differences(self):
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+
+        cells = [
+            SheetBox(5, 5, 28, 28),
+            SheetBox(38, 5, 28, 28),
+            SheetBox(5, 48, 28, 28),
+        ]
+        images = []
+        for active_index in (0, 2, 1):
+            page = np.full((160, 180, 3), 255, dtype=np.uint8)
+            for cell in cells:
+                x, y = 20 + cell.x, 20 + cell.y
+                cv2.rectangle(page, (x, y), (x + cell.w, y + cell.h), (0, 0, 0), 1)
+            active = cells[active_index]
+            ax, ay = 20 + active.x, 20 + active.y
+            cv2.line(
+                page, (ax + 7, ay + 7), (ax + 21, ay + 21),
+                (220, 70, 30), 4,
+            )
+            images.append(page)
+
+        # The first page loses one cell observation; the other pages recover it.
+        page_observations = [
+            [cells[0], cells[2]],
+            cells,
+            cells,
+        ]
+        with patch("stitcher_core._find_red_marked_minimap_grid", return_value=None), \
+             patch("stitcher_core.find_sheet_boxes", side_effect=page_observations):
+            result = _auto_detect_mapping_from_selected_minimap_roi(
+                images,
+                start_page=1,
+                dpi=120,
+                probe_dpi=120,
+                manual_minimap_rect=(20, 20, 100, 90),
+            )
+
+        self.assertEqual(result["method"], "manual_roi_cross_page_difference")
+        self.assertEqual(result["active_cell_indices"], [0, 2, 1])
+        self.assertEqual(result["minimap_cell_count"], 3)
+        self.assertEqual(result["geometry_diagnostics"]["page_detector_cell_counts"], [2, 3, 3])
+        self.assertEqual(result["page_sheet_numbers"], [1, 2, 3])
+
     def test_selected_minimap_roi_still_detects_cells_and_active_page_numbers(self):
         import cv2
         import numpy as np
