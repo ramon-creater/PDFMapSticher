@@ -4052,8 +4052,9 @@ def _auto_detect_minimap_mapping_uncached(
                 reference_image, dpi=dpi, log=log
             )
             if (single_page is not None
-                    and int(single_page.get("minimap_cell_count", 0)) == 1
-                    and len(single_page.get("sheet_cells", [])) == 1):
+                    and int(single_page.get("minimap_cell_count", 0)) == 26
+                    and len(single_page.get("sheet_cells", [])) == 26
+                    and len(single_page.get("active_cell_indices", [])) == 1):
                 return single_page
             raise ValueError(
                 "Для выбранной одной страницы мини-схема должна содержать ровно одну ячейку. "
