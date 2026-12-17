@@ -33,6 +33,12 @@ jobs:
         run: python -m py_compile app.py stitcher_core.py
       - name: Test user-approved preview positions
         run: python -m unittest discover -s tests -p "test_preview_positions.py" -v
+      - name: Install virtual display for Tkinter UI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+      - name: Test interactive preview window
+        run: xvfb-run -a python -m unittest discover -s tests -p "test_preview_window.py" -v
       - name: Test partial minimap observations
         run: python -m unittest discover -s tests -p "test_partial_dark_hatched_minimap.py" -v
       - name: Run real nine-page PDF recognition and assembly
