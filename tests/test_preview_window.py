@@ -161,7 +161,10 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         from unittest.mock import patch
 
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.canvas.configure(width=800, height=600)
         window.update_idletasks()
+        window._update_scrollregion()
+        window._render_visible_canvas()
         index = next(iter(window._canvas_items))
         frame_id = window._canvas_items[index]["frame"]
         before = tuple(window.canvas.coords(frame_id))
