@@ -4239,7 +4239,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 7
+_MINIMAP_CACHE_SCHEMA = 8
 
 
 def _minimap_cache_root() -> Path:
