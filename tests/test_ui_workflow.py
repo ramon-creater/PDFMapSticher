@@ -58,7 +58,8 @@ class UIWorkflowTest(unittest.TestCase):
         self.assertEqual(
             len(self.app.manual_cells or []), 26,
             msg=f"status={self.app.auto_status_label.cget('text')}; "
-                f"manual_cells={self.app.manual_cells}",
+                f"manual_cells={self.app.manual_cells}; "
+                f"log={self.app.log.get('1.0', 'end')}",
         )
         self.assertEqual(str(self.app.build_button["state"]), "normal")
         self.assertIn("26 ячеек", self.app.auto_status_label.cget("text"))
