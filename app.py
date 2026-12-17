@@ -387,6 +387,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._photos = []
         self.zoom = 1.0
         self._fullscreen = False
+        self._left_shift_pressed = False
 
         self.display_base_positions, self.layout_width, self.layout_height = self._layout_components()
 
@@ -672,7 +673,8 @@ class LayoutPreviewWindow(tk.Toplevel):
 
     def _on_arrow_key(self, event):
         """Move the selected sheet 10 px, or 1 px while Shift is held."""
-        step = 1 if (int(getattr(event, "state", 0)) & 0x0001) else 10
+        shift_mask = int(getattr(event, "state", 0)) & 0x0001
+        step = 1 if (self._left_shift_pressed or shift_mask) else 10
         directions = {
             "Left": (0, -step),
             "Right": (0, step),
