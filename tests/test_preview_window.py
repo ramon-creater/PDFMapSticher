@@ -99,16 +99,22 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.assertAlmostEqual(window.zoom, initial_zoom)
 
     def test_fullscreen_can_be_toggled_and_escape_restores_windowed_mode(self):
+        from unittest.mock import patch
+
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
 
-        window._toggle_fullscreen()
-        self.assertTrue(window._fullscreen)
-        self.assertTrue(bool(window.attributes("-fullscreen")))
+        with patch.object(window, "attributes") as attributes:
+            window._toggle_fullscreen()
+            self.assertTrue(window._fullscreen)
+            attributes.assert_called_with("-fullscreen", True)
+            self.assertEqual(window.fullscreen_button.cget("text"), "Оконный режим")
 
-        window._on_escape()
-        self.assertFalse(window._fullscreen)
-        self.assertFalse(bool(window.attributes("-fullscreen")))
+            window._on_escape()
+            self.assertFalse(window._fullscreen)
+            attributes.assert_called_with("-fullscreen", False)
+            self.assertEqual(window.fullscreen_button.cget("text"), "На весь экран")
+
         self.assertTrue(bool(window.winfo_exists()))
 
     def test_reset_selected_and_all_sheets(self):
