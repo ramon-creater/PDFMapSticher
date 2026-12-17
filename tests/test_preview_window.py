@@ -149,12 +149,53 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             window._render_after_id = None
         with patch.object(window, "after", side_effect=["after#1", "after#2"]) as schedule, \
              patch.object(window, "after_cancel") as cancel:
-            window._schedule_render(80)
-            window._schedule_render(80)
+            window._schedule_render(40)
+            window._schedule_render(40)
 
         self.assertEqual(schedule.call_count, 2)
         cancel.assert_called_once_with("after#1")
         self.assertEqual(window._render_after_id, "after#2")
+
+    def test_dragging_moves_existing_canvas_items_without_scheduling_redraw(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        index = next(iter(window._canvas_items))
+        frame_id = window._canvas_items[index]["frame"]
+        before = tuple(window.canvas.coords(frame_id))
+        window._drag_state = (index, 0, 0, 0, 0)
+
+        with patch.object(window.canvas, "canvasx", side_effect=lambda value: value), \
+             patch.object(window.canvas, "canvasy", side_effect=lambda value: value), \
+             patch.object(window, "_schedule_render") as schedule:
+            window._drag_motion(SimpleNamespace(x=12, y=-7))
+
+        after = tuple(window.canvas.coords(frame_id))
+        self.assertNotEqual(before, after)
+        self.assertEqual(round(after[0] - before[0]), 12)
+        self.assertEqual(round(after[1] - before[1]), 7)
+        schedule.assert_not_called()
+
+    def test_tile_cache_reuses_images_after_returning_to_previous_zoom(self):
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        window.zoom = 1.0
+        window._update_scrollregion()
+        window._render_visible_canvas()
+        misses_at_base_zoom = window._tile_cache_misses
+
+        window.zoom = 1.15
+        window._update_scrollregion()
+        window._render_visible_canvas()
+        self.assertGreater(window._tile_cache_misses, misses_at_base_zoom)
+
+        hits_before_return = window._tile_cache_hits
+        window.zoom = 1.0
+        window._update_scrollregion()
+        window._render_visible_canvas()
+        self.assertGreater(window._tile_cache_hits, hits_before_return)
 
     def test_numeric_axis_adjustments_are_returned_as_absolute_positions(self):
         received = []

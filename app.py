@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import OrderedDict
 import queue
 import subprocess
 import threading
@@ -388,9 +389,15 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._drag_state = None
         self._canvas_items = {}
         self._photos = []
+        self._panel_photo_refs = {}
         self._render_after_id = None
-        self._render_debounce_ms = 80
+        self._render_debounce_ms = 40
         self._render_overscan_fraction = 0.20
+        self._tile_photo_cache = OrderedDict()
+        self._tile_photo_cache_bytes = 0
+        self._tile_photo_cache_limit = 96 * 1024 * 1024
+        self._tile_cache_hits = 0
+        self._tile_cache_misses = 0
         self.preview_scale = max(
             0.000001, min(1.0, float(getattr(preview, "render_scale", 1.0)))
         )
@@ -666,91 +673,154 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.yview(*args)
         self._schedule_render()
 
-    def _render_visible_canvas(self):
-        """Draw only panel crops intersecting the viewport plus a small scroll buffer."""
-        self.canvas.delete("rendered")
-        self._photos = []
-        self._canvas_items = {}
-
+    def _current_render_bounds(self):
         viewport_left = float(self.canvas.canvasx(0))
         viewport_top = float(self.canvas.canvasy(0))
         viewport_width = max(1, self.canvas.winfo_width())
         viewport_height = max(1, self.canvas.winfo_height())
         margin_x = viewport_width * self._render_overscan_fraction
         margin_y = viewport_height * self._render_overscan_fraction
-        render_left = viewport_left - margin_x
-        render_top = viewport_top - margin_y
-        render_right = viewport_left + viewport_width + margin_x
-        render_bottom = viewport_top + viewport_height + margin_y
-
-        resampling = (
-            Image.Resampling.LANCZOS if self.zoom < 1
-            else Image.Resampling.NEAREST
+        return (
+            viewport_left - margin_x,
+            viewport_top - margin_y,
+            viewport_left + viewport_width + margin_x,
+            viewport_top + viewport_height + margin_y,
         )
-        for index, panel in enumerate(self._panel_arrays):
-            x, y, right, bottom = self._panel_canvas_bounds(index)
-            if (right <= render_left or x >= render_right
-                    or bottom <= render_top or y >= render_bottom):
-                continue
 
-            # Convert the visible canvas rectangle back to source-thumbnail
-            # coordinates and resize only this crop, not the complete sheet.
-            crop_left = max(0, int(math.floor((render_left - x) / self.zoom)))
-            crop_top = max(0, int(math.floor((render_top - y) / self.zoom)))
-            panel_width, panel_height = self._panel_sizes[index]
-            crop_right = min(
-                panel_width,
-                int(math.ceil((render_right - x) / self.zoom)),
-            )
-            crop_bottom = min(
-                panel_height,
-                int(math.ceil((render_bottom - y) / self.zoom)),
-            )
-            if crop_right <= crop_left or crop_bottom <= crop_top:
-                continue
+    def _tile_size_for_zoom(self):
+        # Keep a tile close to 512 screen pixels, avoiding hundreds of tiny
+        # Tk image objects at overview scale and huge images at high zoom.
+        return max(64, min(2048, int(round(512.0 / max(self.zoom, 0.025)))))
 
-            crop = self._prepare_visible_crop(
-                panel, (crop_left, crop_top, crop_right, crop_bottom)
-            )
-            display_width = max(1, int(round(crop.width * self.zoom)))
-            display_height = max(1, int(round(crop.height * self.zoom)))
-            if crop.size != (display_width, display_height):
-                crop = crop.resize(
-                    (display_width, display_height), resampling
+    def _tile_photo(self, index, tile_bounds):
+        """Return a cached Tk image for one source tile at the current zoom."""
+        left, top, right, bottom = tile_bounds
+        cache_key = (
+            index, left, top, right, bottom, round(float(self.zoom), 4)
+        )
+        cached = self._tile_photo_cache.get(cache_key)
+        if cached is not None:
+            self._tile_photo_cache.move_to_end(cache_key)
+            self._tile_cache_hits += 1
+            return cached
+
+        self._tile_cache_misses += 1
+        panel = self._panel_arrays[index]
+        tile = self._prepare_visible_crop(panel, tile_bounds)
+        display_width = max(1, int(round(tile.width * self.zoom)))
+        display_height = max(1, int(round(tile.height * self.zoom)))
+        if tile.size != (display_width, display_height):
+            if self.zoom < 0.35:
+                resampling = Image.Resampling.BOX
+            elif self.zoom < 0.85:
+                resampling = Image.Resampling.BILINEAR
+            elif self.zoom < 1.0:
+                resampling = Image.Resampling.LANCZOS
+            else:
+                resampling = Image.Resampling.NEAREST
+            tile = tile.resize((display_width, display_height), resampling)
+
+        photo = ImageTk.PhotoImage(tile, master=self.canvas)
+        estimated_bytes = display_width * display_height * 4
+        if estimated_bytes <= self._tile_photo_cache_limit:
+            self._tile_photo_cache[cache_key] = photo
+            self._tile_photo_cache_bytes += estimated_bytes
+            while self._tile_photo_cache_bytes > self._tile_photo_cache_limit:
+                _old_key, old_photo = self._tile_photo_cache.popitem(last=False)
+                self._tile_photo_cache_bytes -= old_photo.width() * old_photo.height() * 4
+        return photo
+
+    def _render_panel(self, index, render_bounds):
+        """Create cached image tiles and overlays for one visible panel."""
+        render_left, render_top, render_right, render_bottom = render_bounds
+        x, y, right, bottom = self._panel_canvas_bounds(index)
+        if (right <= render_left or x >= render_right
+                or bottom <= render_top or y >= render_bottom):
+            return False
+
+        crop_left = max(0, int(math.floor((render_left - x) / self.zoom)))
+        crop_top = max(0, int(math.floor((render_top - y) / self.zoom)))
+        panel_width, panel_height = self._panel_sizes[index]
+        crop_right = min(
+            panel_width, int(math.ceil((render_right - x) / self.zoom))
+        )
+        crop_bottom = min(
+            panel_height, int(math.ceil((render_bottom - y) / self.zoom))
+        )
+        if crop_right <= crop_left or crop_bottom <= crop_top:
+            return False
+
+        tile_size = self._tile_size_for_zoom()
+        first_tile_x = (crop_left // tile_size) * tile_size
+        first_tile_y = (crop_top // tile_size) * tile_size
+        tile_items = []
+        photo_refs = []
+        for tile_top in range(first_tile_y, crop_bottom, tile_size):
+            for tile_left in range(first_tile_x, crop_right, tile_size):
+                tile_right = min(panel_width, tile_left + tile_size)
+                tile_bottom = min(panel_height, tile_top + tile_size)
+                tile_bounds = (tile_left, tile_top, tile_right, tile_bottom)
+                photo = self._tile_photo(index, tile_bounds)
+                image_id = self.canvas.create_image(
+                    x + tile_left * self.zoom,
+                    y + tile_top * self.zoom,
+                    anchor="nw",
+                    image=photo,
+                    tags=("rendered", "sheet", f"sheet_{index}"),
                 )
-            photo = ImageTk.PhotoImage(crop, master=self.canvas)
-            self._photos.append(photo)
+                tile_items.append((image_id, tile_left, tile_top))
+                photo_refs.append(photo)
 
-            image_x = x + crop_left * self.zoom
-            image_y = y + crop_top * self.zoom
-            tags = ("rendered", "sheet", f"sheet_{index}")
-            image_id = self.canvas.create_image(
-                image_x, image_y, anchor="nw", image=photo, tags=tags,
-            )
-            frame_color = "#1769d2" if index == self.selected_index else "#777777"
-            frame_id = self.canvas.create_rectangle(
-                x, y, right, bottom,
-                outline=frame_color,
-                width=3 if index == self.selected_index else 1,
+        frame_color = "#1769d2" if index == self.selected_index else "#777777"
+        frame_id = self.canvas.create_rectangle(
+            x, y, right, bottom,
+            outline=frame_color,
+            width=3 if index == self.selected_index else 1,
+            tags=("rendered", "overlay", f"sheet_{index}"),
+        )
+        label_id = None
+        if (render_left <= x + 7 <= render_right
+                and render_top <= y + 6 <= render_bottom):
+            label_id = self.canvas.create_text(
+                x + 7, y + 6, anchor="nw",
+                text=f"Лист {self.preview_sheet_numbers[index]}  /  PDF {self.preview_page_numbers[index]}",
+                fill=frame_color, font=("Segoe UI", 10, "bold"),
                 tags=("rendered", "overlay", f"sheet_{index}"),
             )
-            label_id = None
-            if (render_left <= x + 7 <= render_right
-                    and render_top <= y + 6 <= render_bottom):
-                label_id = self.canvas.create_text(
-                    x + 7, y + 6, anchor="nw",
-                    text=f"Лист {self.preview_sheet_numbers[index]}  /  PDF {self.preview_page_numbers[index]}",
-                    fill=frame_color, font=("Segoe UI", 10, "bold"),
-                    tags=("rendered", "overlay", f"sheet_{index}"),
-                )
-            self._canvas_items[index] = {
-                "image": image_id,
-                "frame": frame_id,
-                "label": label_id,
-                "width": right - x,
-                "height": bottom - y,
-            }
 
+        self._canvas_items[index] = {
+            "tiles": tile_items,
+            "frame": frame_id,
+            "label": label_id,
+        }
+        self._panel_photo_refs[index] = photo_refs
+        return True
+
+    def _sync_visible_photo_refs(self):
+        self._photos = [
+            photo
+            for panel_photos in self._panel_photo_refs.values()
+            for photo in panel_photos
+        ]
+
+    def _rerender_panel(self, index):
+        """Refresh only one moved sheet, reusing cached tiles where possible."""
+        self.canvas.delete(f"sheet_{index}")
+        self._canvas_items.pop(index, None)
+        self._panel_photo_refs.pop(index, None)
+        self._render_panel(index, self._current_render_bounds())
+        self._sync_visible_photo_refs()
+
+    def _render_visible_canvas(self):
+        """Draw visible panels as cached tiles, leaving off-screen panels unrendered."""
+        self.canvas.delete("rendered")
+        self._photos = []
+        self._panel_photo_refs = {}
+        self._canvas_items = {}
+        render_bounds = self._current_render_bounds()
+        for index in range(len(self._panel_arrays)):
+            self._render_panel(index, render_bounds)
+        self._sync_visible_photo_refs()
         self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
 
     def _update_scrollregion(self):
@@ -790,6 +860,7 @@ class LayoutPreviewWindow(tk.Toplevel):
     def change_zoom(self, factor):
         self.zoom = min(self._max_zoom, max(0.025, self.zoom * factor))
         self._update_scrollregion()
+        self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
         self._schedule_render()
 
     def _on_mouse_wheel(self, event):
@@ -855,11 +926,29 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._nudge(*movement)
         return "break"
 
-    def _move_items(self, index):
-        # Render the new crop for the moved fragment. Off-screen sheets remain
-        # absent from the canvas but still participate in scroll-region bounds.
-        self._update_scrollregion()
-        self._schedule_render()
+    def _move_items(self, index, update_scrollregion=True, refresh_image=False):
+        """Move existing Canvas objects immediately; do not rebuild their bitmaps."""
+        x, y = self._display_xy(index)
+        items = self._canvas_items.get(index)
+        if items is not None:
+            for image_id, tile_left, tile_top in items["tiles"]:
+                self.canvas.coords(
+                    image_id,
+                    x + tile_left * self.zoom,
+                    y + tile_top * self.zoom,
+                )
+            _left, _top, right, bottom = self._panel_canvas_bounds(index)
+            self.canvas.coords(items["frame"], x, y, right, bottom)
+            if items["label"] is not None:
+                self.canvas.coords(items["label"], x + 7, y + 6)
+        elif refresh_image:
+            # A sheet selected in the combo box may have been off-screen.
+            self._render_panel(index, self._current_render_bounds())
+
+        if update_scrollregion:
+            self._update_scrollregion()
+        if refresh_image:
+            self._rerender_panel(index)
 
     def _highlight_selection(self):
         for index, items in self._canvas_items.items():
@@ -868,7 +957,8 @@ class LayoutPreviewWindow(tk.Toplevel):
                 items["frame"], outline=color,
                 width=3 if index == self.selected_index else 1,
             )
-            self.canvas.itemconfigure(items["label"], fill=color)
+            if items["label"] is not None:
+                self.canvas.itemconfigure(items["label"], fill=color)
 
     def _select_index(self, index):
         if not 0 <= index < len(self.positions):
@@ -895,7 +985,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         except (TypeError, ValueError):
             return
         self.deltas[self.selected_index] = [dx, dy]
-        self._move_items(self.selected_index)
+        self._move_items(self.selected_index, refresh_image=True)
 
     def _nudge(self, axis, amount):
         self.deltas[self.selected_index][axis] += int(amount)
@@ -905,7 +995,7 @@ class LayoutPreviewWindow(tk.Toplevel):
             self.dy_var.set(str(self.deltas[self.selected_index][1]))
         finally:
             self._syncing_controls = False
-        self._move_items(self.selected_index)
+        self._move_items(self.selected_index, refresh_image=True)
 
     def _reset_selected(self):
         self.deltas[self.selected_index] = [0, 0]
@@ -914,6 +1004,8 @@ class LayoutPreviewWindow(tk.Toplevel):
     def _reset_all(self):
         self.deltas = [[0, 0] for _ in self.deltas]
         self._refresh_controls(update_canvas=False)
+        for index in list(self._canvas_items):
+            self._move_items(index, update_scrollregion=False)
         self._update_scrollregion()
         self._schedule_render(0)
 
@@ -964,12 +1056,18 @@ class LayoutPreviewWindow(tk.Toplevel):
             self.dy_var.set(str(dy))
         finally:
             self._syncing_controls = False
-        self._schedule_render(40, throttle=True)
+        # Reposition the already-rendered image and frame on this event.
+        # No timer and no image resize/conversion occurs during dragging.
+        self._move_items(index, update_scrollregion=False)
 
     def _drag_end(self, _event):
-        self._drag_state = None
-        self._update_scrollregion()
-        self._schedule_render(0)
+        if self._drag_state is not None:
+            index = self._drag_state[0]
+            self._drag_state = None
+            self._update_scrollregion()
+            # Refresh only the moved panel after the drag; its tile images are
+            # usually already in the LRU cache.
+            self._rerender_panel(index)
 
     def accept(self):
         final_positions = [
@@ -995,6 +1093,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         except tk.TclError:
             pass
         self.destroy()
+        self._tile_photo_cache.clear()
+        self._tile_photo_cache_bytes = 0
+        self._panel_photo_refs.clear()
+        self._photos.clear()
 
 
 class PDFMapStitcherApp(tk.Tk):
