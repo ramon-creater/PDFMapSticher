@@ -8508,11 +8508,9 @@ def _apply_position_overrides(
         )
     result: List[Tuple[int, int]] = []
     for index, value in enumerate(position_overrides):
-        if isinstance(value, (str, bytes)) or len(value) != 2:
-            raise ValueError(
-                f"Для листа с индексом {index} координаты должны содержать X и Y."
-            )
         try:
+            if isinstance(value, (str, bytes)) or len(value) != 2:
+                raise ValueError
             x_value = float(value[0])
             y_value = float(value[1])
             if not math.isfinite(x_value) or not math.isfinite(y_value):
@@ -8520,7 +8518,7 @@ def _apply_position_overrides(
             x, y = int(round(x_value)), int(round(y_value))
         except (TypeError, ValueError, OverflowError):
             raise ValueError(
-                f"Некорректные координаты X/Y для листа с индексом {index}."
+                f"Некорректные координаты X/Y для листа с индексом {index}; требуется пара конечных чисел."
             )
         result.append((x, y))
     return result
