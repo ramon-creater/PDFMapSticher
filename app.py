@@ -388,6 +388,9 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._drag_state = None
         self._canvas_items = {}
         self._photos = []
+        self._render_after_id = None
+        self._render_debounce_ms = 80
+        self._render_overscan_fraction = 0.20
         self.preview_scale = max(
             0.000001, min(1.0, float(getattr(preview, "render_scale", 1.0)))
         )
@@ -430,9 +433,17 @@ class LayoutPreviewWindow(tk.Toplevel):
             canvas_frame, background="#f4f4f4", cursor="fleur",
             highlightthickness=1, highlightbackground="#999999",
         )
-        hbar = ttk.Scrollbar(canvas_frame, orient="horizontal", command=self.canvas.xview)
-        vbar = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(xscrollcommand=hbar.set, yscrollcommand=vbar.set)
+        self.hbar = ttk.Scrollbar(
+            canvas_frame, orient="horizontal", command=self._scroll_x
+        )
+        self.vbar = ttk.Scrollbar(
+            canvas_frame, orient="vertical", command=self._scroll_y
+        )
+        self.canvas.configure(
+            xscrollcommand=self._on_xscroll_changed,
+            yscrollcommand=self._on_yscroll_changed,
+        )
+        hbar, vbar = self.hbar, self.vbar
         self.canvas.grid(row=0, column=0, sticky="nsew")
         vbar.grid(row=0, column=1, sticky="ns")
         hbar.grid(row=1, column=0, sticky="ew")
@@ -444,6 +455,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Button-4>", lambda event: self._on_mouse_wheel_step(event, 1))
         self.canvas.bind("<Button-5>", lambda event: self._on_mouse_wheel_step(event, -1))
+        self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
 
         controls = ttk.LabelFrame(body, text="Положение листа", padding=10)
         controls.pack(side="right", fill="y", padx=(10, 0))
@@ -518,7 +530,8 @@ class LayoutPreviewWindow(tk.Toplevel):
             command=self.accept,
         ).pack(side="right", padx=(0, 8))
 
-        self._render_canvas()
+        self._update_scrollregion()
+        self._render_visible_canvas()
         self.after(120, self.fit_image)
         self.bind("<F11>", self._toggle_fullscreen)
         self.bind("<Escape>", self._on_escape)
@@ -592,60 +605,158 @@ class LayoutPreviewWindow(tk.Toplevel):
             int(round((y - dy * self.preview_scale) * self.zoom)),
         )
 
-    def _render_canvas(self):
-        self.canvas.delete("all")
+    def _panel_canvas_bounds(self, index):
+        x, y = self._display_xy(index)
+        image = self._panel_images[index]
+        width = max(1, int(round(image.width * self.zoom)))
+        height = max(1, int(round(image.height * self.zoom)))
+        return x, y, x + width, y + height
+
+    def _schedule_render(self, delay_ms=None, throttle=False):
+        """Schedule one viewport render; optionally throttle continuous dragging."""
+        if self._render_after_id is not None:
+            if throttle:
+                return
+            try:
+                self.after_cancel(self._render_after_id)
+            except tk.TclError:
+                pass
+            self._render_after_id = None
+
+        delay = self._render_debounce_ms if delay_ms is None else max(0, int(delay_ms))
+        try:
+            self._render_after_id = self.after(delay, self._run_scheduled_render)
+        except tk.TclError:
+            self._render_after_id = None
+
+    def _run_scheduled_render(self):
+        self._render_after_id = None
+        try:
+            if self.winfo_exists():
+                self._render_visible_canvas()
+        except tk.TclError:
+            pass
+
+    def _on_canvas_configure(self, _event=None):
+        self._schedule_render()
+
+    def _on_xscroll_changed(self, first, last):
+        self.hbar.set(first, last)
+        self._schedule_render()
+
+    def _on_yscroll_changed(self, first, last):
+        self.vbar.set(first, last)
+        self._schedule_render()
+
+    def _scroll_x(self, *args):
+        self.canvas.xview(*args)
+        self._schedule_render()
+
+    def _scroll_y(self, *args):
+        self.canvas.yview(*args)
+        self._schedule_render()
+
+    def _render_visible_canvas(self):
+        """Draw only panel crops intersecting the viewport plus a small scroll buffer."""
+        self.canvas.delete("rendered")
         self._photos = []
         self._canvas_items = {}
+
+        viewport_left = float(self.canvas.canvasx(0))
+        viewport_top = float(self.canvas.canvasy(0))
+        viewport_width = max(1, self.canvas.winfo_width())
+        viewport_height = max(1, self.canvas.winfo_height())
+        margin_x = viewport_width * self._render_overscan_fraction
+        margin_y = viewport_height * self._render_overscan_fraction
+        render_left = viewport_left - margin_x
+        render_top = viewport_top - margin_y
+        render_right = viewport_left + viewport_width + margin_x
+        render_bottom = viewport_top + viewport_height + margin_y
+
+        resampling = (
+            Image.Resampling.LANCZOS if self.zoom < 1
+            else Image.Resampling.NEAREST
+        )
         for index, original in enumerate(self._panel_images):
-            width = max(1, int(round(original.width * self.zoom)))
-            height = max(1, int(round(original.height * self.zoom)))
-            resampling = Image.Resampling.LANCZOS if self.zoom < 1 else Image.Resampling.NEAREST
-            shown = original.resize((width, height), resampling)
-            photo = ImageTk.PhotoImage(shown)
-            self._photos.append(photo)
-            x, y = self._display_xy(index)
-            image_id = self.canvas.create_image(
-                x, y, anchor="nw", image=photo, tags=("sheet", f"sheet_{index}"),
+            x, y, right, bottom = self._panel_canvas_bounds(index)
+            if (right <= render_left or x >= render_right
+                    or bottom <= render_top or y >= render_bottom):
+                continue
+
+            # Convert the visible canvas rectangle back to source-thumbnail
+            # coordinates and resize only this crop, not the complete sheet.
+            crop_left = max(0, int(math.floor((render_left - x) / self.zoom)))
+            crop_top = max(0, int(math.floor((render_top - y) / self.zoom)))
+            crop_right = min(
+                original.width,
+                int(math.ceil((render_right - x) / self.zoom)),
             )
+            crop_bottom = min(
+                original.height,
+                int(math.ceil((render_bottom - y) / self.zoom)),
+            )
+            if crop_right <= crop_left or crop_bottom <= crop_top:
+                continue
+
+            crop = original.crop((crop_left, crop_top, crop_right, crop_bottom))
+            display_width = max(1, int(round(crop.width * self.zoom)))
+            display_height = max(1, int(round(crop.height * self.zoom)))
+            if crop.size != (display_width, display_height):
+                crop = crop.resize(
+                    (display_width, display_height), resampling
+                )
+            photo = ImageTk.PhotoImage(crop, master=self.canvas)
+            self._photos.append(photo)
+
+            image_x = x + crop_left * self.zoom
+            image_y = y + crop_top * self.zoom
+            tags = ("rendered", "sheet", f"sheet_{index}")
+            image_id = self.canvas.create_image(
+                image_x, image_y, anchor="nw", image=photo, tags=tags,
+            )
+            frame_color = "#1769d2" if index == self.selected_index else "#777777"
+            frame_id = self.canvas.create_rectangle(
+                x, y, right, bottom,
+                outline=frame_color,
+                width=3 if index == self.selected_index else 1,
+                tags=("rendered", "overlay", f"sheet_{index}"),
+            )
+            label_id = None
+            if (render_left <= x + 7 <= render_right
+                    and render_top <= y + 6 <= render_bottom):
+                label_id = self.canvas.create_text(
+                    x + 7, y + 6, anchor="nw",
+                    text=f"Лист {self.preview.sheet_numbers[index]}  /  PDF {self.preview.page_numbers[index]}",
+                    fill=frame_color, font=("Segoe UI", 10, "bold"),
+                    tags=("rendered", "overlay", f"sheet_{index}"),
+                )
             self._canvas_items[index] = {
                 "image": image_id,
-                "width": width,
-                "height": height,
+                "frame": frame_id,
+                "label": label_id,
+                "width": right - x,
+                "height": bottom - y,
             }
-        for index in range(len(self._panel_images)):
-            x, y = self._display_xy(index)
-            width = self._canvas_items[index]["width"]
-            height = self._canvas_items[index]["height"]
-            sheet_id = self.preview.sheet_numbers[index]
-            page_number = self.preview.page_numbers[index]
-            color = "#1769d2" if index == self.selected_index else "#777777"
-            frame_id = self.canvas.create_rectangle(
-                x, y, x + width, y + height,
-                outline=color, width=3 if index == self.selected_index else 1,
-                tags=("overlay", f"sheet_{index}"),
-            )
-            label_id = self.canvas.create_text(
-                x + 7, y + 6, anchor="nw",
-                text=f"Лист {sheet_id}  /  PDF {page_number}",
-                fill=color, font=("Segoe UI", 10, "bold"),
-                tags=("overlay", f"sheet_{index}"),
-            )
-            self._canvas_items[index]["frame"] = frame_id
-            self._canvas_items[index]["label"] = label_id
-        self._update_scrollregion()
+
         self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
 
     def _update_scrollregion(self):
-        current = []
-        for index, items in self._canvas_items.items():
-            x, y = self._display_xy(index)
-            current.append((
-                x, y, x + items["width"], y + items["height"],
-            ))
-        min_x = min([0] + [item[0] for item in current]) - 24
-        min_y = min([0] + [item[1] for item in current]) - 24
-        max_x = max([int(self.layout_width * self.zoom + 48)] + [item[2] + 24 for item in current])
-        max_y = max([int(self.layout_height * self.zoom + 48)] + [item[3] + 24 for item in current])
+        # The scrollable extent must include every sheet, including those whose
+        # image is currently not instantiated on the canvas.
+        bounds = [
+            self._panel_canvas_bounds(index)
+            for index in range(len(self._panel_images))
+        ]
+        min_x = min([0] + [item[0] for item in bounds]) - 24
+        min_y = min([0] + [item[1] for item in bounds]) - 24
+        max_x = max(
+            [int(self.layout_width * self.zoom + 48)]
+            + [item[2] + 24 for item in bounds]
+        )
+        max_y = max(
+            [int(self.layout_height * self.zoom + 48)]
+            + [item[3] + 24 for item in bounds]
+        )
         self.canvas.configure(scrollregion=(min_x, min_y, max_x, max_y))
 
     def fit_image(self):
@@ -657,14 +768,16 @@ class LayoutPreviewWindow(tk.Toplevel):
             available_width / max(1, self.layout_width),
             available_height / max(1, self.layout_height),
         )
-        self.zoom = max(0.025, self.zoom)
-        self._render_canvas()
+        self.zoom = max(0.025, min(self.zoom, self._max_zoom))
+        self._update_scrollregion()
         self.canvas.xview_moveto(0)
         self.canvas.yview_moveto(0)
+        self._schedule_render(0)
 
     def change_zoom(self, factor):
         self.zoom = min(self._max_zoom, max(0.025, self.zoom * factor))
-        self._render_canvas()
+        self._update_scrollregion()
+        self._schedule_render()
 
     def _on_mouse_wheel(self, event):
         """Zoom in/out with the mouse wheel over the layout canvas."""
@@ -730,15 +843,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         return "break"
 
     def _move_items(self, index):
-        if index not in self._canvas_items:
-            return
-        x, y = self._display_xy(index)
-        items = self._canvas_items[index]
-        width, height = items["width"], items["height"]
-        self.canvas.coords(items["image"], x, y)
-        self.canvas.coords(items["frame"], x, y, x + width, y + height)
-        self.canvas.coords(items["label"], x + 7, y + 6)
+        # Render the new crop for the moved fragment. Off-screen sheets remain
+        # absent from the canvas but still participate in scroll-region bounds.
         self._update_scrollregion()
+        self._schedule_render()
 
     def _highlight_selection(self):
         for index, items in self._canvas_items.items():
@@ -792,18 +900,19 @@ class LayoutPreviewWindow(tk.Toplevel):
 
     def _reset_all(self):
         self.deltas = [[0, 0] for _ in self.deltas]
-        self._refresh_controls()
-        for index in range(len(self.deltas)):
-            self._move_items(index)
+        self._refresh_controls(update_canvas=False)
+        self._update_scrollregion()
+        self._schedule_render(0)
 
-    def _refresh_controls(self):
+    def _refresh_controls(self, update_canvas=True):
         self._syncing_controls = True
         try:
             self.dx_var.set(str(self.deltas[self.selected_index][0]))
             self.dy_var.set(str(self.deltas[self.selected_index][1]))
         finally:
             self._syncing_controls = False
-        self._move_items(self.selected_index)
+        if update_canvas:
+            self._move_items(self.selected_index)
 
     def _drag_start(self, event):
         x = self.canvas.canvasx(event.x)
@@ -842,10 +951,12 @@ class LayoutPreviewWindow(tk.Toplevel):
             self.dy_var.set(str(dy))
         finally:
             self._syncing_controls = False
-        self._move_items(index)
+        self._schedule_render(40, throttle=True)
 
     def _drag_end(self, _event):
         self._drag_state = None
+        self._update_scrollregion()
+        self._schedule_render(0)
 
     def accept(self):
         final_positions = [
@@ -860,6 +971,12 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.close()
 
     def close(self):
+        if self._render_after_id is not None:
+            try:
+                self.after_cancel(self._render_after_id)
+            except tk.TclError:
+                pass
+            self._render_after_id = None
         try:
             self.grab_release()
         except tk.TclError:

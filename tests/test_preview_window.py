@@ -80,6 +80,65 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window.accept()
         self.assertEqual(received, [[(110, 190), (180, 205)]])
 
+    def make_many_component_preview(self, count=30):
+        return SimpleNamespace(
+            panels=[
+                np.full((32, 48, 3), 255, dtype=np.uint8)
+                for _ in range(count)
+            ],
+            positions=[(0, index * 100) for index in range(count)],
+            page_numbers=list(range(1, count + 1)),
+            sheet_numbers=list(range(1, count + 1)),
+            components=[[index] for index in range(count)],
+        )
+
+    def test_canvas_instantiates_only_visible_panels_and_updates_after_scroll(self):
+        window = LayoutPreviewWindow(
+            self.root, self.make_many_component_preview(), lambda _positions: None
+        )
+        window.update_idletasks()
+        window.zoom = 1.0
+        window._update_scrollregion()
+        window.canvas.yview_moveto(0)
+        window._render_visible_canvas()
+
+        first_visible = set(window._canvas_items)
+        self.assertGreater(len(first_visible), 0)
+        self.assertLess(len(first_visible), len(window._panel_images))
+        self.assertLess(len(window._photos), len(window._panel_images))
+
+        window.canvas.yview_moveto(1.0)
+        window._render_visible_canvas()
+        last_visible = set(window._canvas_items)
+        self.assertGreater(max(last_visible), max(first_visible))
+        self.assertLess(len(last_visible), len(window._panel_images))
+
+    def test_scrollregion_includes_panels_that_are_not_rendered(self):
+        window = LayoutPreviewWindow(
+            self.root, self.make_many_component_preview(), lambda _positions: None
+        )
+        window.update_idletasks()
+        window.zoom = 1.0
+        window._update_scrollregion()
+        self.assertEqual(
+            len(window._canvas_items) < len(window._panel_images), True
+        )
+        region = tuple(float(value) for value in window.canvas.cget("scrollregion").split())
+        self.assertGreater(region[3], window.canvas.winfo_height() * 2)
+
+    def test_render_requests_are_debounced(self):
+        from unittest.mock import patch
+
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        with patch.object(window, "after", side_effect=["after#1", "after#2"]) as schedule, \
+             patch.object(window, "after_cancel") as cancel:
+            window._schedule_render(80)
+            window._schedule_render(80)
+
+        self.assertEqual(schedule.call_count, 2)
+        cancel.assert_called_once_with("after#1")
+        self.assertEqual(window._render_after_id, "after#2")
+
     def test_numeric_axis_adjustments_are_returned_as_absolute_positions(self):
         received = []
         window = LayoutPreviewWindow(self.root, self.make_preview(), received.append)
