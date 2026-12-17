@@ -50,7 +50,66 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.assertEqual(window.dy_var.get(), "-12")
 
         window.accept()
-        self.assertEqual(received, [[(100, 200), (187, 193)]])
+        self.assertEqual(received, [[(100, 200), (187, 217)]])
+
+    def test_positive_y_moves_up_and_negative_y_moves_down(self):
+        received = []
+        window = LayoutPreviewWindow(self.root, self.make_preview(), received.append)
+        window.update_idletasks()
+
+        initial_x, initial_y = window._display_xy(0)
+        window._nudge(1, 5)
+        self.assertEqual(window._display_xy(0), (initial_x, initial_y - 5))
+        window._nudge(1, -8)
+        self.assertEqual(window._display_xy(0), (initial_x, initial_y + 3))
+
+        window.accept()
+        self.assertEqual(received, [[(100, 197), (180, 205)]])
+
+    def test_arrow_keys_move_by_ten_or_one_pixel_with_shift(self):
+        received = []
+        window = LayoutPreviewWindow(self.root, self.make_preview(), received.append)
+        window.update_idletasks()
+
+        from types import SimpleNamespace
+        window._on_arrow_key(SimpleNamespace(keysym="Right", state=0))
+        window._on_arrow_key(SimpleNamespace(keysym="Up", state=0))
+        self.assertEqual(window.deltas[0], [10, 10])
+
+        window._on_arrow_key(SimpleNamespace(keysym="Left", state=1))
+        window._on_arrow_key(SimpleNamespace(keysym="Down", state=1))
+        self.assertEqual(window.deltas[0], [9, 9])
+
+        window._left_shift_pressed = True
+        window._on_arrow_key(SimpleNamespace(keysym="Right", state=0))
+        self.assertEqual(window.deltas[0], [10, 9])
+
+        window.accept()
+        self.assertEqual(received, [[(110, 191), (180, 205)]])
+
+    def test_mouse_wheel_changes_zoom_in_both_directions(self):
+        from types import SimpleNamespace
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        initial_zoom = window.zoom
+
+        window._on_mouse_wheel(SimpleNamespace(delta=120))
+        self.assertAlmostEqual(window.zoom, initial_zoom * 1.15)
+        window._on_mouse_wheel_step(None, -1)
+        self.assertAlmostEqual(window.zoom, initial_zoom)
+
+    def test_fullscreen_can_be_toggled_and_escape_restores_windowed_mode(self):
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+
+        window._toggle_fullscreen()
+        self.assertTrue(window._fullscreen)
+        self.assertTrue(bool(window.attributes("-fullscreen")))
+
+        window._on_escape()
+        self.assertFalse(window._fullscreen)
+        self.assertFalse(bool(window.attributes("-fullscreen")))
+        self.assertTrue(bool(window.winfo_exists()))
 
     def test_reset_selected_and_all_sheets(self):
         received = []
