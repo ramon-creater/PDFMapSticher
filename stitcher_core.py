@@ -3287,12 +3287,326 @@ def _auto_detect_staggered_26_mapping_from_page_rois(
     }
 
 
+
+
+def _auto_detect_mapping_from_selected_minimap_roi(
+    images: Sequence[np.ndarray],
+    start_page: int,
+    dpi: int,
+    probe_dpi: int,
+    manual_minimap_rect: Sequence[int],
+    log: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """Use a user-selected first-page ROI, then automatically map every page to a cell.
+
+    The operator only identifies the mini-map's approximate outer rectangle.
+    Cell geometry is detected inside that ROI, the template is matched on all
+    pages, and the moving red marker or dark hatch determines the active cell.
+    """
+    count = len(images)
+    if count < 2:
+        raise ValueError(
+            "Для автоматического сопоставления по выделенной мини-схеме "
+            "нужно выбрать не менее двух страниц."
+        )
+    if len(manual_minimap_rect) != 4:
+        raise ValueError("Область мини-схемы должна содержать x, y, ширину и высоту.")
+
+    source_x, source_y, source_w, source_h = map(int, manual_minimap_rect)
+    if source_x < 0 or source_y < 0 or source_w < 30 or source_h < 30:
+        raise ValueError("Выделенная область мини-схемы слишком мала или имеет неверные координаты.")
+
+    input_scale = float(probe_dpi) / float(dpi)
+    roi_x = int(round(source_x * input_scale))
+    roi_y = int(round(source_y * input_scale))
+    roi_w = int(round(source_w * input_scale))
+    roi_h = int(round(source_h * input_scale))
+    reference = _ensure_bgr_u8(images[0])
+    page_h, page_w = reference.shape[:2]
+    if roi_x + roi_w > page_w or roi_y + roi_h > page_h:
+        raise ValueError("Выделенная область мини-схемы выходит за границы первой страницы.")
+
+    selected_roi = reference[roi_y:roi_y + roi_h, roi_x:roi_x + roi_w]
+    if selected_roi.size == 0:
+        raise ValueError("Не удалось прочитать выделенную область мини-схемы.")
+
+    # A tight manual selection is best, but trimming large white margins makes
+    # the geometry detector less dependent on how generously the user dragged.
+    candidate_rois = [(selected_roi, 0, 0)]
+    gray_roi = cv2.cvtColor(selected_roi, cv2.COLOR_BGR2GRAY)
+    ys, xs = np.where(gray_roi < 248)
+    if len(xs) and len(ys):
+        margin_x = max(4, int(round(0.025 * roi_w)))
+        margin_y = max(4, int(round(0.025 * roi_h)))
+        cx0 = max(0, int(xs.min()) - margin_x)
+        cy0 = max(0, int(ys.min()) - margin_y)
+        cx1 = min(roi_w, int(xs.max()) + 1 + margin_x)
+        cy1 = min(roi_h, int(ys.max()) + 1 + margin_y)
+        if (cx0, cy0, cx1, cy1) != (0, 0, roi_w, roi_h):
+            candidate_rois.append((selected_roi[cy0:cy1, cx0:cx1], cx0, cy0))
+
+    detected = None
+    for candidate_roi, offset_x, offset_y in candidate_rois:
+        candidate_boxes = _deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))
+        if len(candidate_boxes) == count:
+            detected = (candidate_roi, offset_x, offset_y, candidate_boxes)
+            break
+
+    if detected is None:
+        candidates_seen = []
+        for candidate_roi, _offset_x, _offset_y in candidate_rois:
+            candidates_seen.append(len(_deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))))
+        raise ValueError(
+            "Область мини-схемы выделена, но автоматический поиск ячеек не подтвердил "
+            f"ровно {count} листов (найдено: {candidates_seen}). "
+            "Уточните область и повторите попытку; при повторной неудаче используйте ручную разметку."
+        )
+
+    candidate_roi, trim_x, trim_y, boxes = detected
+    widths = np.asarray([box.w for box in boxes], dtype=np.float64)
+    heights = np.asarray([box.h for box in boxes], dtype=np.float64)
+    cv_w = float(widths.std() / max(widths.mean(), 1.0))
+    cv_h = float(heights.std() / max(heights.mean(), 1.0))
+    if max(cv_w, cv_h) > 0.38:
+        raise ValueError(
+            "В выделенной области найдены прямоугольники, но их размеры слишком различаются "
+            "для надёжного автоматического сопоставления."
+        )
+
+    cell_size = float(median([min(box.w, box.h) for box in boxes]))
+    pad = max(6, int(round(cell_size * 0.40)))
+    bx0 = min(box.x for box in boxes)
+    by0 = min(box.y for box in boxes)
+    bx1 = max(box.x + box.w for box in boxes)
+    by1 = max(box.y + box.h for box in boxes)
+    tx0 = max(0, bx0 - pad)
+    ty0 = max(0, by0 - pad)
+    tx1 = min(candidate_roi.shape[1], bx1 + pad)
+    ty1 = min(candidate_roi.shape[0], by1 + pad)
+    template = candidate_roi[ty0:ty1, tx0:tx1].copy()
+    if template.shape[0] < 30 or template.shape[1] < 30:
+        raise ValueError("Не удалось сформировать шаблон мини-схемы из выделенной области.")
+
+    cells = [
+        SheetBox(
+            int(box.x - tx0), int(box.y - ty0),
+            int(box.w), int(box.h),
+        )
+        for box in boxes
+    ]
+    template_abs_x = roi_x + trim_x + tx0
+    template_abs_y = roi_y + trim_y + ty0
+
+    # Red/pink active-cell annotations move from page to page. Remove them
+    # before matching so the template is anchored by the stable cell network.
+    template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    template_red = _generic_red_mark_mask(template)
+    template_gray[template_red > 0] = 255
+    template_gray = cv2.GaussianBlur(template_gray, (3, 3), 0)
+
+    matches: List[Match] = [Match(template_abs_x, template_abs_y, 1.0, 1.0)]
+    template_scores = [1.0]
+    scale_candidates = np.arange(0.85, 1.151, 0.025)
+    for page_index, image in enumerate(images[1:], start=1):
+        page_number = start_page + page_index
+        page_bgr = _ensure_bgr_u8(image)
+        page_gray = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY)
+        page_red = _generic_red_mark_mask(page_bgr)
+        page_gray[page_red > 0] = 255
+        page_gray = cv2.GaussianBlur(page_gray, (3, 3), 0)
+
+        best = None
+        for candidate_scale in scale_candidates:
+            tw = max(10, int(round(template_gray.shape[1] * float(candidate_scale))))
+            th = max(10, int(round(template_gray.shape[0] * float(candidate_scale))))
+            if tw > page_gray.shape[1] or th > page_gray.shape[0]:
+                continue
+            interpolation = cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC
+            scaled_template = cv2.resize(
+                template_gray, (tw, th), interpolation=interpolation
+            )
+            response = cv2.matchTemplate(
+                page_gray, scaled_template, cv2.TM_CCOEFF_NORMED
+            )
+            _, score, _, location = cv2.minMaxLoc(response)
+            candidate = (
+                float(score), float(candidate_scale),
+                int(location[0]), int(location[1]), tw, th,
+            )
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+
+        if best is None or best[0] < 0.42:
+            score = 0.0 if best is None else best[0]
+            raise ValueError(
+                f"На странице {page_number} не удалось найти выделенную мини-схему "
+                f"достаточно уверенно (совпадение {score:.2f})."
+            )
+        score, candidate_scale, loc_x, loc_y, _match_w, _match_h = best
+        matches.append(Match(loc_x, loc_y, candidate_scale, score))
+        template_scores.append(score)
+
+    # First try the explicitly coloured active marker. A red outline/diagonal
+    # should be unique inside the mini-map cells on every selected page.
+    red_indices = []
+    red_scores = []
+    red_ratios = []
+    red_confident = True
+    for image, match in zip(images, matches):
+        red_mask = _generic_red_mark_mask(image)
+        densities = []
+        counts = []
+        for cell in cells:
+            px = match.x + int(round(cell.x * match.scale))
+            py = match.y + int(round(cell.y * match.scale))
+            pw = max(4, int(round(cell.w * match.scale)))
+            ph = max(4, int(round(cell.h * match.scale)))
+            x0, y0 = max(0, px), max(0, py)
+            x1 = min(red_mask.shape[1], px + pw)
+            y1 = min(red_mask.shape[0], py + ph)
+            if x1 <= x0 or y1 <= y0:
+                counts.append(0)
+                densities.append(0.0)
+                continue
+            cell_mask = red_mask[y0:y1, x0:x1]
+            red_count = int(np.count_nonzero(cell_mask))
+            counts.append(red_count)
+            densities.append(float(red_count / max(cell_mask.size, 1)))
+
+        order = np.argsort(np.asarray(densities, dtype=np.float64))[::-1]
+        active_index = int(order[0])
+        best_density = float(densities[active_index])
+        second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
+        ratio = best_density / max(second_density, 0.001)
+        area = int(cells[active_index].w * cells[active_index].h * match.scale * match.scale)
+        minimum_red = max(8, int(round(area * 0.006)))
+        confident = (
+            counts[active_index] >= minimum_red
+            and best_density >= 0.006
+            and ratio >= 1.8
+        )
+        red_indices.append(active_index)
+        red_scores.append(best_density)
+        red_ratios.append(ratio)
+        red_confident = red_confident and confident
+
+    red_confident = red_confident and len(set(red_indices)) == count
+    if red_confident:
+        active_indices = red_indices
+        active_scores = red_scores
+        active_ratios = red_ratios
+        method = "manual_roi_red_marker"
+        assignment_share = 1.0
+    else:
+        score_matrix = np.asarray([
+            hatch_scores(image, match, cells)
+            for image, match in zip(images, matches)
+        ], dtype=np.float64)
+        cross_page_baseline = (
+            count >= 8 and count >= int(round(0.60 * len(cells)))
+        )
+        global_assignment = _assign_hatched_cells_globally(
+            score_matrix, cross_page_baseline=cross_page_baseline
+        )
+
+        local_indices = np.argmax(score_matrix, axis=1).astype(int)
+        local_best = score_matrix[np.arange(count), local_indices]
+        second_scores = np.asarray([
+            np.partition(row, -2)[-2] if row.size >= 2 else 0.0
+            for row in score_matrix
+        ], dtype=np.float64)
+        local_ratios = local_best / np.maximum(second_scores, 0.015)
+
+        if global_assignment is not None and global_assignment.get("confidence"):
+            active_indices = list(global_assignment["assigned_indices"])
+            active_scores = list(global_assignment["assigned_raw_scores"])
+            active_ratios = list(global_assignment["assignment_shares"])
+            assignment_share = float(global_assignment["minimum_assignment_share"])
+        elif (
+            float(local_best.min()) >= 0.12
+            and float(local_ratios.min()) >= 1.25
+            and len(set(local_indices.tolist())) == count
+        ):
+            active_indices = local_indices.tolist()
+            active_scores = local_best.tolist()
+            active_ratios = local_ratios.tolist()
+            assignment_share = 1.0
+        else:
+            raise ValueError(
+                "Мини-схема найдена, но положение активного листа на страницах "
+                "не удалось определить однозначно по красной отметке или штриховке. "
+                "Перейдите к ручной разметке прямоугольников."
+            )
+        method = "manual_roi_dark_hatch"
+
+    scale_out = float(dpi) / float(probe_dpi)
+    sheet_cells = []
+    for page_index, cell_index in enumerate(active_indices):
+        cell = cells[int(cell_index)]
+        sheet_cells.append((
+            int(round(cell.x * scale_out)),
+            int(round(cell.y * scale_out)),
+            max(8, int(round(cell.w * scale_out))),
+            max(8, int(round(cell.h * scale_out))),
+            int(page_index + 1),
+        ))
+    sheet_cells.sort(key=lambda item: item[4])
+
+    page_minimap_rects = []
+    for match in matches:
+        page_minimap_rects.append((
+            int(round(match.x * scale_out)),
+            int(round(match.y * scale_out)),
+            max(8, int(round(template.shape[1] * match.scale * scale_out))),
+            max(8, int(round(template.shape[0] * match.scale * scale_out))),
+        ))
+
+    mini_rect = (
+        int(round(template_abs_x * scale_out)),
+        int(round(template_abs_y * scale_out)),
+        max(8, int(round(template.shape[1] * scale_out))),
+        max(8, int(round(template.shape[0] * scale_out))),
+    )
+    minimum_template_match = float(min(template_scores))
+    minimum_active_score = float(min(active_scores))
+    minimum_active_ratio = float(min(active_ratios))
+    result = {
+        "mini_rect": mini_rect,
+        "page_minimap_rects": page_minimap_rects,
+        "sheet_cells": sheet_cells,
+        "page_sheet_numbers": list(range(1, count + 1)),
+        "minimap_cell_count": len(cells),
+        "active_cell_indices": [int(value) for value in active_indices],
+        "probe_dpi": int(probe_dpi),
+        "template_match_scores": [round(float(value), 4) for value in template_scores],
+        "active_cell_scores": [round(float(value), 4) for value in active_scores],
+        "active_cell_score_ratios": [round(float(value), 4) for value in active_ratios],
+        "manual_roi_assisted": True,
+        "method": method,
+        "confidence": {
+            "minimum_template_match": minimum_template_match,
+            "minimum_active_cell_score": minimum_active_score,
+            "minimum_active_cell_ratio": minimum_active_ratio,
+            "minimum_global_assignment_share": float(assignment_share),
+        },
+    }
+    _log(
+        log,
+        "Мини-схема распознана после ручного указания области: "
+        f"{count} страниц сопоставлены с {len(cells)} ячейками; "
+        f"метод активной ячейки: {method}; "
+        f"минимальное совпадение шаблона {minimum_template_match:.3f}."
+    )
+    return result
+
+
 def _auto_detect_minimap_mapping_uncached(
     pdf_path: str,
     start_page: int,
     end_page: int,
     dpi: int = 200,
     log: Optional[Callable[[str], None]] = None,
+    manual_minimap_rect: Optional[Sequence[int]] = None,
 ) -> dict:
     """Automatically detect the mini-map and infer PDF-page-to-cell mapping.
 
@@ -3345,17 +3659,24 @@ def _auto_detect_minimap_mapping_uncached(
         # first page once, then only its normalized mini-map rectangle on later
         # pages. If any crop is inconsistent, fall back to the established
         # cross-page full-page detector below.
-        fast_26 = _auto_detect_staggered_26_mapping_from_page_rois(
-            doc, reference_image, start_page, end_page, dpi=dpi, log=log
-        )
-        if fast_26 is not None:
-            return fast_26
+        if manual_minimap_rect is None:
+            fast_26 = _auto_detect_staggered_26_mapping_from_page_rois(
+                doc, reference_image, start_page, end_page, dpi=dpi, log=log
+            )
+            if fast_26 is not None:
+                return fast_26
 
         images = [reference_image]
         for page_number in range(start_page + 1, end_page + 1):
             images.append(load_page_image(doc[page_number - 1], dpi=probe_dpi))
     finally:
         doc.close()
+
+    if manual_minimap_rect is not None:
+        return _auto_detect_mapping_from_selected_minimap_roi(
+            images, start_page=start_page, dpi=dpi, probe_dpi=probe_dpi,
+            manual_minimap_rect=manual_minimap_rect, log=log,
+        )
 
     # Larger mini-maps with a red diagonal marker are handled first.  Their
     # reference-template matcher works from one canonical grid and does not
@@ -3563,7 +3884,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 6
+_MINIMAP_CACHE_SCHEMA = 7
 
 
 def _minimap_cache_root() -> Path:
@@ -3592,6 +3913,7 @@ def auto_detect_minimap_mapping(
     end_page: int,
     dpi: int = 200,
     log: Optional[Callable[[str], None]] = None,
+    manual_minimap_rect: Optional[Sequence[int]] = None,
 ) -> dict:
     """Cached public entry point for mini-map recognition.
 
@@ -3604,8 +3926,9 @@ def auto_detect_minimap_mapping(
     if start_page < 1 or end_page < start_page:
         raise ValueError("Неверный диапазон страниц для автоматического распознавания.")
     source_hash = _pdf_content_sha256(resolved)
+    roi_cache_value = list(map(int, manual_minimap_rect)) if manual_minimap_rect is not None else None
     cache_token = hashlib.sha256(
-        f"{source_hash}|{start_page}|{end_page}|{int(dpi)}|{_MINIMAP_CACHE_SCHEMA}".encode("utf-8")
+        f"{source_hash}|{start_page}|{end_page}|{int(dpi)}|{_MINIMAP_CACHE_SCHEMA}|{json.dumps(roi_cache_value)}".encode("utf-8")
     ).hexdigest()
     cache_path = _minimap_cache_root() / f"minimap_{cache_token}.json"
     if cache_path.is_file():
@@ -3615,6 +3938,7 @@ def auto_detect_minimap_mapping(
                     and payload.get("source_sha256") == source_hash
                     and payload.get("page_range") == [int(start_page), int(end_page)]
                     and payload.get("dpi") == int(dpi)
+                    and payload.get("manual_minimap_rect") == roi_cache_value
                     and isinstance(payload.get("result"), dict)):
                 _log(log, f"Мини-схема загружена из кэша распознавания (страницы {start_page}–{end_page}, DPI {dpi}); PDF повторно не растеризовался.")
                 return payload["result"]
@@ -3622,7 +3946,8 @@ def auto_detect_minimap_mapping(
             _log(log, f"Кэш распознавания повреждён и будет пересоздан: {exc}")
 
     result = _auto_detect_minimap_mapping_uncached(
-        resolved, start_page, end_page, dpi=dpi, log=log
+        resolved, start_page, end_page, dpi=dpi, log=log,
+        manual_minimap_rect=manual_minimap_rect,
     )
     try:
         payload = {
@@ -3630,6 +3955,7 @@ def auto_detect_minimap_mapping(
             "source_sha256": source_hash,
             "page_range": [int(start_page), int(end_page)],
             "dpi": int(dpi),
+            "manual_minimap_rect": roi_cache_value,
             "result": result,
         }
         temp_path = cache_path.with_suffix(".tmp")
