@@ -404,7 +404,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.zoom_label.pack(side="left", padx=10)
         ttk.Label(
             toolbar,
-            text="Перетаскивайте лист мышью или задавайте точные смещения ΔX/ΔY справа.",
+            text="Стрелки: 10 px; левый Shift + стрелка: 1 px; колесо: масштаб; F11: весь экран.",
             foreground="#555555",
         ).pack(side="left", padx=(12, 0))
 
@@ -509,11 +509,17 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.after(120, self.fit_image)
         self.bind("<F11>", self._toggle_fullscreen)
         self.bind("<Escape>", self._on_escape)
-        for key in ("Left", "Right", "Up", "Down"):
-            self.bind(f"<{key}>", self._on_arrow_key)
-        self.bind("<KeyPress-Shift_L>", self._on_left_shift_press)
-        self.bind("<KeyRelease-Shift_L>", self._on_left_shift_release)
+        self._bind_keyboard_controls(self)
         self.after_idle(self.canvas.focus_set)
+
+    def _bind_keyboard_controls(self, widget):
+        """Install arrow bindings before widget-class bindings on every child."""
+        for key in ("Left", "Right", "Up", "Down"):
+            widget.bind(f"<KeyPress-{key}>", self._on_arrow_key, add="+")
+        widget.bind("<KeyPress-Shift_L>", self._on_left_shift_press, add="+")
+        widget.bind("<KeyRelease-Shift_L>", self._on_left_shift_release, add="+")
+        for child in widget.winfo_children():
+            self._bind_keyboard_controls(child)
 
     def _layout_components(self):
         count = len(self.positions)
