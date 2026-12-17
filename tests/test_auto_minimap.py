@@ -8,6 +8,9 @@ from stitcher_core import (
     SheetBox,
     auto_detect_minimap_mapping,
     _auto_detect_mapping_from_selected_minimap_roi,
+    _merge_minimap_cell_geometry,
+    _minimap_cross_page_difference_scores,
+    _assign_minimap_cells_by_cross_page_difference,
 )
 
 
@@ -38,6 +41,69 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
             "PPT_testpdf-41-49.pdf", 9, [0, 2, 1, 3, 4, 5, 6, 7, 8]
         )
 
+
+
+    def test_geometry_is_merged_across_pages_and_missing_cell_is_reconstructed(self):
+        # The second row is missing its middle frame on every page. The shared
+        # row pitch from the first row is enough to reconstruct that cell.
+        base_boxes = [
+            SheetBox(0, 0, 20, 20),
+            SheetBox(40, 0, 20, 20),
+            SheetBox(80, 0, 20, 20),
+            SheetBox(0, 40, 20, 20),
+            SheetBox(80, 40, 20, 20),
+        ]
+        pages = [base_boxes, base_boxes, base_boxes]
+        cells, diagnostics = _merge_minimap_cell_geometry(pages, expected_count=6)
+
+        self.assertEqual(len(cells), 6)
+        self.assertEqual(diagnostics["observed_cell_count"], 5)
+        self.assertEqual(diagnostics["inferred_cell_count"], 1)
+        self.assertEqual(diagnostics["row_count"], 2)
+        self.assertTrue(any(
+            abs(cell.center[0] - 50.0) < 1.0 and abs(cell.center[1] - 50.0) < 1.0
+            for cell in cells
+        ))
+
+    def test_active_cells_are_identified_by_cross_page_visual_differences(self):
+        import cv2
+        import numpy as np
+
+        cells = [
+            SheetBox(10, 10, 32, 32),
+            SheetBox(58, 10, 32, 32),
+            SheetBox(10, 58, 32, 32),
+        ]
+        images = []
+        active_indices = [0, 2, 1]
+        for active_index in active_indices:
+            image = np.full((110, 110, 3), 255, dtype=np.uint8)
+            for cell in cells:
+                cv2.rectangle(
+                    image,
+                    (cell.x, cell.y),
+                    (cell.x + cell.w, cell.y + cell.h),
+                    (0, 0, 0),
+                    1,
+                )
+            cell = cells[active_index]
+            # Use a non-red, non-neutral marker to ensure this path depends on
+            # change between pages rather than a dedicated colour/hatch rule.
+            cv2.line(
+                image,
+                (cell.x + 7, cell.y + 7),
+                (cell.x + cell.w - 7, cell.y + cell.h - 7),
+                (220, 70, 30),
+                4,
+            )
+            images.append(image)
+
+        scores = _minimap_cross_page_difference_scores(images, cells)
+        self.assertIsNotNone(scores)
+        assignment = _assign_minimap_cells_by_cross_page_difference(scores)
+        self.assertIsNotNone(assignment)
+        self.assertTrue(assignment["confidence"])
+        self.assertEqual(assignment["assigned_indices"], active_indices)
 
     def test_selected_minimap_roi_still_detects_cells_and_active_page_numbers(self):
         import cv2
