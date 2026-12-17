@@ -969,9 +969,13 @@ class LayoutPreviewWindow(tk.Toplevel):
         """Zoom in/out while keeping the image point below the cursor fixed."""
         delta = int(getattr(event, "delta", 0) or 0)
         if delta:
+            anchor = (
+                getattr(event, "x", max(1, self.canvas.winfo_width()) / 2.0),
+                getattr(event, "y", max(1, self.canvas.winfo_height()) / 2.0),
+            )
             self.change_zoom(
                 1.15 if delta > 0 else (1.0 / 1.15),
-                anchor=(event.x, event.y),
+                anchor=anchor,
             )
         return "break"
 
