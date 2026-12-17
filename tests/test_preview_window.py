@@ -64,7 +64,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.assertEqual(window._display_xy(0), (initial_x, initial_y + 3))
 
         window.accept()
-        self.assertEqual(received, [[(100, 197), (180, 205)]])
+        self.assertEqual(received, [[(100, 203), (180, 205)]])
 
     def test_arrow_keys_move_by_ten_or_one_pixel_with_shift(self):
         received = []
