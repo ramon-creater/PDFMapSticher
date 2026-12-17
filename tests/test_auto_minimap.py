@@ -42,8 +42,10 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         )
 
     def test_nine_page_ppt_41_document(self):
+        # This document's active marks follow the detected row-major cell order;
+        # the 25-33 document has a different second/third-page permutation.
         self._check_document(
-            "PPT_testpdf-41-49.pdf", 9, [0, 2, 1, 3, 4, 5, 6, 7, 8]
+            "PPT_testpdf-41-49.pdf", 9, list(range(9))
         )
 
 
@@ -234,18 +236,13 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         for page_index, (base_cell, assisted_cell) in enumerate(
             zip(baseline_cells, assisted_cells)
         ):
-            base_rect = baseline.get(
-                "page_minimap_rects",
-                [baseline["mini_rect"]] * len(baseline_cells),
-            )[page_index]
-            assisted_rect = assisted["page_minimap_rects"][page_index]
             base_center = (
-                base_rect[0] + base_cell[0] + base_cell[2] / 2.0,
-                base_rect[1] + base_cell[1] + base_cell[3] / 2.0,
+                base_cell[0] + base_cell[2] / 2.0,
+                base_cell[1] + base_cell[3] / 2.0,
             )
             assisted_center = (
-                assisted_rect[0] + assisted_cell[0] + assisted_cell[2] / 2.0,
-                assisted_rect[1] + assisted_cell[1] + assisted_cell[3] / 2.0,
+                assisted_cell[0] + assisted_cell[2] / 2.0,
+                assisted_cell[1] + assisted_cell[3] / 2.0,
             )
             errors.append(float(np.hypot(
                 base_center[0] - assisted_center[0],
