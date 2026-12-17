@@ -55,7 +55,11 @@ class UIWorkflowTest(unittest.TestCase):
             time.sleep(0.02)
         self.app.update()
         self.assertFalse(self.app.auto_running)
-        self.assertEqual(len(self.app.manual_cells), 26)
+        self.assertEqual(
+            len(self.app.manual_cells or []), 26,
+            msg=f"status={self.app.auto_status_label.cget('text')}; "
+                f"manual_cells={self.app.manual_cells}",
+        )
         self.assertEqual(str(self.app.build_button["state"]), "normal")
         self.assertIn("26 ячеек", self.app.auto_status_label.cget("text"))
 
@@ -74,6 +78,10 @@ class UIWorkflowTest(unittest.TestCase):
     def test_minimap_assistance_button_has_a_dedicated_full_width_row(self):
         self.assertEqual(self.app.assist_button.cget("text"), "Выделить мини-схему")
         self.assertIs(self.app.assist_button.master, self.app.auto_actions_row)
+        self.assertIs(self.app.auto_main_row.master, self.app.auto_frame)
+        self.assertIs(self.app.auto_actions_row.master, self.app.auto_frame)
+        self.app.geometry("720x900")
+        self.app.update_idletasks()
         self.app.assist_button.pack(side="left")
         self.app.update_idletasks()
         self.assertGreaterEqual(
