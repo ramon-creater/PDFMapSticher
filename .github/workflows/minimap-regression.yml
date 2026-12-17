@@ -9,6 +9,7 @@ on:
       - "app.py"
       - "tests/**"
       - "examples/run_sample_46a60760.py"
+      - "examples/diagnose_1482_minimap.py"
       - ".github/workflows/minimap-regression.yml"
       - "requirements.txt"
 
