@@ -3887,6 +3887,35 @@ def _auto_detect_mapping_from_selected_minimap_roi(
                 } if difference_matrix is not None else None
             )
 
+    # The selected page range may be a subset of a larger detected grid,
+    # and geometric detectors can also leave an isolated same-sized false
+    # candidate. Once every selected page has a unique active cell, keep only
+    # the cells actually supported by this page set and remap their indices.
+    candidate_cell_count = len(aligned_cell_geometry)
+    used_cell_indices = sorted(set(int(value) for value in active_indices))
+    if len(used_cell_indices) != count:
+        raise ValueError(
+            "Активные ячейки не образуют взаимно-однозначное соответствие выбранным страницам."
+        )
+    if candidate_cell_count > count:
+        old_to_new = {
+            old_index: new_index
+            for new_index, old_index in enumerate(used_cell_indices)
+        }
+        removed_indices = [
+            index for index in range(candidate_cell_count)
+            if index not in old_to_new
+        ]
+        aligned_cell_geometry = [
+            aligned_cell_geometry[index] for index in used_cell_indices
+        ]
+        active_indices = [old_to_new[int(value)] for value in active_indices]
+        geometry_diagnostics["candidate_cell_count_before_pruning"] = candidate_cell_count
+        geometry_diagnostics["unassigned_cell_indices_removed"] = [
+            int(index) for index in removed_indices
+        ]
+        geometry_diagnostics["unassigned_cell_count_removed"] = len(removed_indices)
+
     scale_out = float(dpi) / float(probe_dpi)
     sheet_cells = []
     for page_index, cell_index in enumerate(active_indices):
