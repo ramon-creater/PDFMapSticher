@@ -76,7 +76,7 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
                 start_page=1,
                 dpi=120,
                 probe_dpi=120,
-                manual_minimap_rect=(35, 25, 180, 115),
+                manual_minimap_rect=(40, 30, 180, 115),
             )
 
         self.assertTrue(result["manual_roi_assisted"])
