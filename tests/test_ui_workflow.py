@@ -71,6 +71,16 @@ class UIWorkflowTest(unittest.TestCase):
         self.assertEqual(str(self.app.auto_button["state"]), "normal")
 
 
+    def test_minimap_assistance_button_has_a_dedicated_full_width_row(self):
+        self.assertEqual(self.app.assist_button.cget("text"), "Выделить мини-схему")
+        self.assertIs(self.app.assist_button.master, self.app.auto_actions_row)
+        self.app.assist_button.pack(side="left")
+        self.app.update_idletasks()
+        self.assertGreaterEqual(
+            self.app.auto_actions_row.winfo_width(),
+            self.app.assist_button.winfo_reqwidth(),
+        )
+
     def test_recognition_failure_offers_roi_assistance_before_full_manual_fallback(self):
         pdf = ROOT / "examples" / "1767-ПП-19-22.pdf"
         with patch("app.filedialog.askopenfilename", return_value=str(pdf)):
@@ -108,6 +118,7 @@ class UIWorkflowTest(unittest.TestCase):
         self.assertEqual(self.app.calibration_start, 1)
         self.assertFalse(self.app.assist_button.winfo_ismapped())
         self.assertEqual(str(self.app.build_button["state"]), "disabled")
+        self.assertEqual(self.app.manual_toggle_button.cget("text"), "Отменить")
 
     def test_seam_removal_option_is_available_and_off_by_default(self):
         self.assertFalse(bool(self.app.remove_seam_lines.get()))
