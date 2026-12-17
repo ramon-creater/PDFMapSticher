@@ -3632,11 +3632,21 @@ def _auto_detect_mapping_from_selected_minimap_roi(
     # search template, allowing later pages to contribute missing cell edges.
     gray_roi = cv2.cvtColor(selected_roi, cv2.COLOR_BGR2GRAY)
     ys, xs = np.where(gray_roi < 248)
-    # Keep the user's selected coordinate origin. The full ROI is also useful
-    # as a stable registration window when some cell borders are absent on the
-    # first page but visible on later pages.
+    # Trim only the large margins, preserving the actual image origin. A
+    # compact matching window improves template registration because blank
+    # margins otherwise dominate correlation on differently marked pages.
     trim_x = trim_y = 0
     candidate_roi = selected_roi
+    if len(xs) and len(ys):
+        margin_x = max(4, int(round(0.025 * roi_w)))
+        margin_y = max(4, int(round(0.025 * roi_h)))
+        cx0 = max(0, int(xs.min()) - margin_x)
+        cy0 = max(0, int(ys.min()) - margin_y)
+        cx1 = min(roi_w, int(xs.max()) + 1 + margin_x)
+        cy1 = min(roi_h, int(ys.max()) + 1 + margin_y)
+        if cx1 - cx0 >= 30 and cy1 - cy0 >= 30:
+            candidate_roi = selected_roi[cy0:cy1, cx0:cx1]
+            trim_x, trim_y = cx0, cy0
 
     template = candidate_roi.copy()
     if template.shape[0] < 30 or template.shape[1] < 30:
