@@ -576,11 +576,21 @@ class LayoutPreviewWindow(tk.Toplevel):
             )
             self._canvas_items[index]["frame"] = frame_id
             self._canvas_items[index]["label"] = label_id
-        self.canvas.configure(
-            scrollregion=(0, 0, int(self.layout_width * self.zoom + 48),
-                          int(self.layout_height * self.zoom + 48)),
-        )
+        self._update_scrollregion()
         self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
+
+    def _update_scrollregion(self):
+        current = []
+        for index, items in self._canvas_items.items():
+            x, y = self._display_xy(index)
+            current.append((
+                x, y, x + items["width"], y + items["height"],
+            ))
+        min_x = min([0] + [item[0] for item in current]) - 24
+        min_y = min([0] + [item[1] for item in current]) - 24
+        max_x = max([int(self.layout_width * self.zoom + 48)] + [item[2] + 24 for item in current])
+        max_y = max([int(self.layout_height * self.zoom + 48)] + [item[3] + 24 for item in current])
+        self.canvas.configure(scrollregion=(min_x, min_y, max_x, max_y))
 
     def fit_image(self):
         self.update_idletasks()
@@ -597,7 +607,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.yview_moveto(0)
 
     def change_zoom(self, factor):
-        self.zoom = min(4.0, max(0.025, self.zoom * factor))
+        self.zoom = min(8.0, max(0.025, self.zoom * factor))
         self._render_canvas()
 
     def _on_ctrl_wheel(self, event):
@@ -612,13 +622,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.coords(items["image"], x, y)
         self.canvas.coords(items["frame"], x, y, x + width, y + height)
         self.canvas.coords(items["label"], x + 7, y + 6)
-        self.canvas.configure(
-            scrollregion=(
-                0, 0,
-                max(int(self.layout_width * self.zoom + 48), x + width + 48),
-                max(int(self.layout_height * self.zoom + 48), y + height + 48),
-            )
-        )
+        self._update_scrollregion()
 
     def _highlight_selection(self):
         for index, items in self._canvas_items.items():
@@ -688,11 +692,15 @@ class LayoutPreviewWindow(tk.Toplevel):
     def _drag_start(self, event):
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
-        closest = self.canvas.find_closest(x, y)
-        if not closest:
+        overlapping = self.canvas.find_overlapping(x, y, x, y)
+        if not overlapping:
             return
-        tags = self.canvas.gettags(closest[0])
-        sheet_tag = next((tag for tag in tags if tag.startswith("sheet_")), None)
+        sheet_tag = None
+        for item_id in reversed(overlapping):
+            tags = self.canvas.gettags(item_id)
+            sheet_tag = next((tag for tag in tags if tag.startswith("sheet_")), None)
+            if sheet_tag is not None:
+                break
         if sheet_tag is None:
             return
         index = int(sheet_tag.split("_", 1)[1])
