@@ -234,7 +234,10 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         for page_index, (base_cell, assisted_cell) in enumerate(
             zip(baseline_cells, assisted_cells)
         ):
-            base_rect = baseline["page_minimap_rects"][page_index]
+            base_rect = baseline.get(
+                "page_minimap_rects",
+                [baseline["mini_rect"]] * len(baseline_cells),
+            )[page_index]
             assisted_rect = assisted["page_minimap_rects"][page_index]
             base_center = (
                 base_rect[0] + base_cell[0] + base_cell[2] / 2.0,
