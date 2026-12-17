@@ -389,7 +389,6 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._canvas_items = {}
         self._photos = []
         self._render_after_id = None
-        self._focus_after_id = None
         self._render_debounce_ms = 80
         self._render_overscan_fraction = 0.20
         self.preview_scale = max(
@@ -555,15 +554,6 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.bind("<F11>", self._toggle_fullscreen)
         self.bind("<Escape>", self._on_escape)
         self._bind_keyboard_controls(self)
-        self._focus_after_id = self.after_idle(self._set_canvas_focus)
-
-    def _set_canvas_focus(self):
-        self._focus_after_id = None
-        try:
-            if self.winfo_exists() and self.canvas.winfo_exists():
-                self.canvas.focus_set()
-        except tk.TclError:
-            pass
 
     def _bind_keyboard_controls(self, widget):
         """Install arrow bindings before widget-class bindings on every child."""
@@ -994,14 +984,12 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.close()
 
     def close(self):
-        for callback_id in (self._render_after_id, self._focus_after_id):
-            if callback_id is not None:
-                try:
-                    self.after_cancel(callback_id)
-                except tk.TclError:
-                    pass
+        if self._render_after_id is not None:
+            try:
+                self.after_cancel(self._render_after_id)
+            except tk.TclError:
+                pass
         self._render_after_id = None
-        self._focus_after_id = None
         try:
             self.grab_release()
         except tk.TclError:
