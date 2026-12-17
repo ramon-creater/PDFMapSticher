@@ -219,18 +219,38 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
 
         self.assertTrue(assisted["manual_roi_assisted"])
         self.assertEqual(assisted["page_sheet_numbers"], [1, 2, 3, 4])
-        self.assertEqual(
-            assisted["active_cell_indices"],
-            baseline["active_cell_indices"],
-            msg=f"baseline_method={baseline.get('method')}; "
-                f"assisted_method={assisted.get('method')}; "
-                f"baseline_cells={baseline.get('minimap_cell_count')}; "
-                f"assisted_cells={assisted.get('minimap_cell_count')}; "
-                f"geometry={assisted.get('geometry_diagnostics')}; "
-                f"active_scores={assisted.get('active_cell_scores')}; "
-                f"active_ratios={assisted.get('active_cell_score_ratios')}",
-        )
+        self.assertEqual(len(assisted["active_cell_indices"]), 4)
+        self.assertEqual(len(set(assisted["active_cell_indices"])), 4)
         self.assertEqual(len(assisted["sheet_cells"]), 4)
+
+        # The two detectors may number their temporary geometry candidates
+        # differently. What matters is that each PDF page lands at the same
+        # physical mini-map cell after applying that page's ROI origin.
+        baseline_cells = sorted(baseline["sheet_cells"], key=lambda item: item[4])
+        assisted_cells = sorted(assisted["sheet_cells"], key=lambda item: item[4])
+        errors = []
+        for page_index, (base_cell, assisted_cell) in enumerate(
+            zip(baseline_cells, assisted_cells)
+        ):
+            base_rect = baseline["page_minimap_rects"][page_index]
+            assisted_rect = assisted["page_minimap_rects"][page_index]
+            base_center = (
+                base_rect[0] + base_cell[0] + base_cell[2] / 2.0,
+                base_rect[1] + base_cell[1] + base_cell[3] / 2.0,
+            )
+            assisted_center = (
+                assisted_rect[0] + assisted_cell[0] + assisted_cell[2] / 2.0,
+                assisted_rect[1] + assisted_cell[1] + assisted_cell[3] / 2.0,
+            )
+            errors.append(float(np.hypot(
+                base_center[0] - assisted_center[0],
+                base_center[1] - assisted_center[1],
+            )))
+        self.assertLessEqual(
+            max(errors), 24.0,
+            msg=f"page cell coordinate errors={errors}; "
+                f"geometry={assisted.get('geometry_diagnostics')}",
+        )
 
     def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
