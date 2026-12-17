@@ -831,9 +831,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         index, start_x, start_y, start_dx, start_dy = self._drag_state
         current_x = self.canvas.canvasx(event.x)
         current_y = self.canvas.canvasy(event.y)
-        dx = start_dx + int(round((current_x - start_x) / max(self.zoom, 1e-6)))
+        display_scale = max(self.zoom * self.preview_scale, 1e-6)
+        dx = start_dx + int(round((current_x - start_x) / display_scale))
         # Dragging upward increases ΔY; dragging downward decreases it.
-        dy = start_dy - int(round((current_y - start_y) / max(self.zoom, 1e-6)))
+        dy = start_dy - int(round((current_y - start_y) / display_scale))
         self.deltas[index] = [dx, dy]
         self._syncing_controls = True
         try:

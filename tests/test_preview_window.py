@@ -61,6 +61,25 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window.accept()
         self.assertEqual(received, [[(110, 190), (180, 205)]])
 
+    def test_dragging_uses_source_pixel_scale_for_downscaled_preview(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        preview = self.make_preview()
+        preview.render_scale = 0.5
+        received = []
+        window = LayoutPreviewWindow(self.root, preview, received.append)
+        window.update_idletasks()
+        window._drag_state = (0, 0, 0, 0, 0)
+
+        with patch.object(window.canvas, "canvasx", side_effect=lambda value: value), \
+             patch.object(window.canvas, "canvasy", side_effect=lambda value: value):
+            window._drag_motion(SimpleNamespace(x=5, y=-5))
+
+        self.assertEqual(window.deltas[0], [10, 10])
+        window.accept()
+        self.assertEqual(received, [[(110, 190), (180, 205)]])
+
     def test_numeric_axis_adjustments_are_returned_as_absolute_positions(self):
         received = []
         window = LayoutPreviewWindow(self.root, self.make_preview(), received.append)
