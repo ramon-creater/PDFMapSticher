@@ -43,6 +43,44 @@ def main():
         diagnostics["page_count"] = len(doc)
         images = [sc.load_page_image(page, dpi=120) for page in doc]
 
+    # The mini-map in this drawing is faint and compact. Save a dedicated
+    # 300-DPI crop of its lower-right page region so grid lines, numbering and
+    # the moving hatch can be examined independently of the main map artwork.
+    high_res_crops = []
+    with fitz.open(source) as high_doc:
+        for page_index, page in enumerate(high_doc):
+            pix = page.get_pixmap(
+                matrix=fitz.Matrix(300 / 72.0, 300 / 72.0),
+                alpha=False,
+            )
+            high = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                pix.height, pix.width, pix.n
+            )
+            if pix.n == 4:
+                high = cv2.cvtColor(high, cv2.COLOR_RGBA2BGR)
+            else:
+                high = cv2.cvtColor(high, cv2.COLOR_RGB2BGR)
+            hh, hw = high.shape[:2]
+            crop = high[
+                int(round(0.79 * hh)):int(round(0.95 * hh)),
+                int(round(0.63 * hw)):int(round(0.96 * hw)),
+            ]
+            crop_path = out / f"minimap-hi-page-{page_index + 1:02d}.jpg"
+            cv2.imwrite(str(crop_path), crop, [cv2.IMWRITE_JPEG_QUALITY, 96])
+            crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            crop_image = Image.fromarray(crop_rgb)
+            crop_image.thumbnail((420, 300))
+            high_res_crops.append((page_index + 1, crop_image))
+
+    crop_contact = Image.new("RGB", (4 * 430, 4 * 330), "white")
+    crop_draw = ImageDraw.Draw(crop_contact)
+    for i, (page_no, crop_image) in enumerate(high_res_crops):
+        x = (i % 4) * 430 + 5
+        y = (i // 4) * 330 + 24
+        crop_contact.paste(crop_image, (x, y))
+        crop_draw.text((x, y - 18), f"Mini-map page {page_no}", fill="black")
+    crop_contact.save(out / "minimap-highres-contact.jpg", quality=94)
+
     previews = []
     for page_index, image in enumerate(images):
         page_no = page_index + 1
