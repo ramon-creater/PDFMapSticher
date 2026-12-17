@@ -49,6 +49,14 @@ jobs:
         run: xvfb-run -a python -m unittest discover -s tests -p "test_ui_workflow.py" -v
       - name: Diagnose the new 1482 minimap document
         run: python examples/diagnose_1482_minimap.py
+      - name: Upload 1482 minimap diagnostic images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimap-debug-1482
+          path: test-output/1482/
+          if-no-files-found: error
+          retention-days: 14
       - name: Run real nine-page PDF recognition and assembly
         run: python examples/run_sample_46a60760.py
       - name: Upload stitched image and diagnostics
