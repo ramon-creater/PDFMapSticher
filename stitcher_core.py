@@ -3778,79 +3778,88 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         for index, cell in enumerate(cells)
     ]
 
-    # First use explicit red marks: they are highly specific when present.
-    red_indices = []
-    red_scores = []
-    red_ratios = []
-    red_confident = True
-    for image, match in zip(images, matches):
-        red_mask = _generic_red_mark_mask(image)
-        densities = []
-        counts = []
-        for cell in aligned_cell_geometry:
-            px = match.x + int(round(cell.x * match.scale))
-            py = match.y + int(round(cell.y * match.scale))
-            pw = max(4, int(round(cell.w * match.scale)))
-            ph = max(4, int(round(cell.h * match.scale)))
-            x0, y0 = max(0, px), max(0, py)
-            x1 = min(red_mask.shape[1], px + pw)
-            y1 = min(red_mask.shape[0], py + ph)
-            if x1 <= x0 or y1 <= y0:
-                counts.append(0)
-                densities.append(0.0)
-                continue
-            cell_mask = red_mask[y0:y1, x0:x1]
-            red_count = int(np.count_nonzero(cell_mask))
-            counts.append(red_count)
-            densities.append(float(red_count / max(cell_mask.size, 1)))
-
-        order = np.argsort(np.asarray(densities, dtype=np.float64))[::-1]
-        active_index = int(order[0])
-        best_density = float(densities[active_index])
-        second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
-        ratio = best_density / max(second_density, 0.001)
-        area = int(aligned_cell_geometry[active_index].w * aligned_cell_geometry[active_index].h * match.scale * match.scale)
-        minimum_red = max(8, int(round(area * 0.006)))
-        confident = (
-            counts[active_index] >= minimum_red
-            and best_density >= 0.006
-            and ratio >= 1.8
-        )
-        red_indices.append(active_index)
-        red_scores.append(best_density)
-        red_ratios.append(ratio)
-        red_confident = red_confident and confident
-
-    red_confident = red_confident and len(set(red_indices)) == count
-    if red_confident:
-        active_indices = red_indices
-        active_scores = red_scores
-        active_ratios = red_ratios
-        assignment_share = 1.0
-        method = "manual_roi_red_marker"
-        difference_diagnostics = None
+    # First compare the same geometrical cells across all pages. This is the
+    # primary signal: it detects any moving outline/fill/hatch, regardless of
+    # its colour or drawing style, and suppresses static page numbers/linework.
+    difference_matrix = _minimap_cross_page_difference_scores(
+        aligned_rois, aligned_cell_geometry
+    )
+    difference_assignment = (
+        _assign_minimap_cells_by_cross_page_difference(difference_matrix)
+        if difference_matrix is not None else None
+    )
+    difference_diagnostics = None
+    if difference_assignment and difference_assignment.get("confidence"):
+        active_indices = list(difference_assignment["assigned_indices"])
+        active_scores = list(difference_assignment["assigned_scores"])
+        active_ratios = list(difference_assignment["assignment_shares"])
+        assignment_share = float(difference_assignment["minimum_assignment_share"])
+        method = "manual_roi_cross_page_difference"
+        difference_diagnostics = {
+            "minimum_score_margin": float(difference_assignment["minimum_score_margin"]),
+            "score_matrix": np.round(difference_matrix, 4).tolist(),
+        }
     else:
-        # Page-to-page differences are the primary general-purpose signal.
-        # They work with changing fills/outlines/hatches even when their colour
-        # is unknown, while the robust per-cell median suppresses static text.
-        difference_matrix = _minimap_cross_page_difference_scores(
-            aligned_rois, aligned_cell_geometry
-        )
-        difference_assignment = (
-            _assign_minimap_cells_by_cross_page_difference(difference_matrix)
-            if difference_matrix is not None else None
-        )
-        if difference_assignment and difference_assignment.get("confidence"):
-            active_indices = list(difference_assignment["assigned_indices"])
-            active_scores = list(difference_assignment["assigned_scores"])
-            active_ratios = list(difference_assignment["assignment_shares"])
-            assignment_share = float(difference_assignment["minimum_assignment_share"])
-            method = "manual_roi_cross_page_difference"
-            difference_diagnostics = {
-                "minimum_score_margin": float(difference_assignment["minimum_score_margin"]),
-                "score_matrix": np.round(difference_matrix, 4).tolist(),
-            }
+        # Explicit red marks remain a high-specificity fallback when the
+        # selected range is too short for a robust cross-page median, or when
+        # the page-to-page visual changes are too weak/ambiguous.
+        red_indices = []
+        red_scores = []
+        red_ratios = []
+        red_confident = True
+        for image, match in zip(images, matches):
+            red_mask = _generic_red_mark_mask(image)
+            densities = []
+            counts = []
+            for cell in aligned_cell_geometry:
+                px = match.x + int(round(cell.x * match.scale))
+                py = match.y + int(round(cell.y * match.scale))
+                pw = max(4, int(round(cell.w * match.scale)))
+                ph = max(4, int(round(cell.h * match.scale)))
+                x0, y0 = max(0, px), max(0, py)
+                x1 = min(red_mask.shape[1], px + pw)
+                y1 = min(red_mask.shape[0], py + ph)
+                if x1 <= x0 or y1 <= y0:
+                    counts.append(0)
+                    densities.append(0.0)
+                    continue
+                cell_mask = red_mask[y0:y1, x0:x1]
+                red_count = int(np.count_nonzero(cell_mask))
+                counts.append(red_count)
+                densities.append(float(red_count / max(cell_mask.size, 1)))
+
+            order = np.argsort(np.asarray(densities, dtype=np.float64))[::-1]
+            active_index = int(order[0])
+            best_density = float(densities[active_index])
+            second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
+            ratio = best_density / max(second_density, 0.001)
+            area = int(
+                aligned_cell_geometry[active_index].w
+                * aligned_cell_geometry[active_index].h
+                * match.scale * match.scale
+            )
+            minimum_red = max(8, int(round(area * 0.006)))
+            confident = (
+                counts[active_index] >= minimum_red
+                and best_density >= 0.006
+                and ratio >= 1.8
+            )
+            red_indices.append(active_index)
+            red_scores.append(best_density)
+            red_ratios.append(ratio)
+            red_confident = red_confident and confident
+
+        red_confident = red_confident and len(set(red_indices)) == count
+        if red_confident:
+            active_indices = red_indices
+            active_scores = red_scores
+            active_ratios = red_ratios
+            assignment_share = 1.0
+            method = "manual_roi_red_marker"
         else:
+            # Hatch density is the final legacy fallback. It remains useful for
+            # diagrams whose active cell is marked by black diagonal strokes
+            # and whose other page-to-page differences are minimal.
             score_matrix = np.asarray([
                 hatch_scores(image, match, aligned_cell_geometry)
                 for image, match in zip(images, matches)
@@ -3891,11 +3900,10 @@ def _auto_detect_mapping_from_selected_minimap_roi(
                     "ни по красным отметкам или штриховке. Перейдите к ручной разметке."
                 )
             method = "manual_roi_dark_hatch"
-            difference_diagnostics = (
-                {
+            if difference_matrix is not None:
+                difference_diagnostics = {
                     "score_matrix": np.round(difference_matrix, 4).tolist()
-                } if difference_matrix is not None else None
-            )
+                }
 
     # The selected page range may be a subset of a larger detected grid,
     # and geometric detectors can also leave an isolated same-sized false
