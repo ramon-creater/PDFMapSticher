@@ -358,6 +358,389 @@ class MultiRectSelector(_ZoomableImageWindow):
         self.destroy()
 
 
+class LayoutPreviewWindow(tk.Toplevel):
+    """Interactive review of the automatic sheet layout before final assembly."""
+
+    def __init__(self, parent, preview, on_accept):
+        super().__init__(parent)
+        self.parent = parent
+        self.preview = preview
+        self.on_accept = on_accept
+        self.transient(parent)
+        self.grab_set()
+        self.title("Предварительный просмотр раскладки")
+        screen_w = max(980, self.winfo_screenwidth() - 50)
+        screen_h = max(650, self.winfo_screenheight() - 90)
+        win_w = min(1320, screen_w)
+        win_h = min(900, screen_h)
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(min(900, win_w), min(600, win_h))
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _event: self.close())
+
+        self.positions = [(int(x), int(y)) for x, y in preview.positions]
+        self.deltas = [[0, 0] for _ in self.positions]
+        self.selected_index = 0
+        self._syncing_controls = False
+        self._drag_state = None
+        self._canvas_items = {}
+        self._photos = []
+        self.zoom = 1.0
+
+        self.display_base_positions, self.layout_width, self.layout_height = self._layout_components()
+
+        toolbar = ttk.Frame(self, padding=(10, 7, 10, 4))
+        toolbar.pack(side="top", fill="x")
+        ttk.Button(toolbar, text="−", width=4, command=lambda: self.change_zoom(0.75)).pack(side="left")
+        ttk.Button(toolbar, text="+", width=4, command=lambda: self.change_zoom(1.35)).pack(side="left", padx=(4, 8))
+        ttk.Button(toolbar, text="По размеру окна", command=self.fit_image).pack(side="left")
+        self.zoom_label = ttk.Label(toolbar, text="")
+        self.zoom_label.pack(side="left", padx=10)
+        ttk.Label(
+            toolbar,
+            text="Перетаскивайте лист мышью или задавайте точные смещения ΔX/ΔY справа.",
+            foreground="#555555",
+        ).pack(side="left", padx=(12, 0))
+
+        body = ttk.Frame(self, padding=(10, 4, 10, 4))
+        body.pack(fill="both", expand=True)
+
+        canvas_frame = ttk.Frame(body)
+        canvas_frame.pack(side="left", fill="both", expand=True)
+        self.canvas = tk.Canvas(
+            canvas_frame, background="#f4f4f4", cursor="fleur",
+            highlightthickness=1, highlightbackground="#999999",
+        )
+        hbar = ttk.Scrollbar(canvas_frame, orient="horizontal", command=self.canvas.xview)
+        vbar = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(xscrollcommand=hbar.set, yscrollcommand=vbar.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+        canvas_frame.rowconfigure(0, weight=1)
+        canvas_frame.columnconfigure(0, weight=1)
+        self.canvas.bind("<ButtonPress-1>", self._drag_start)
+        self.canvas.bind("<B1-Motion>", self._drag_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        self.canvas.bind("<Control-MouseWheel>", self._on_ctrl_wheel)
+        self.canvas.bind("<Control-Button-4>", lambda _event: self.change_zoom(1.25))
+        self.canvas.bind("<Control-Button-5>", lambda _event: self.change_zoom(0.8))
+
+        controls = ttk.LabelFrame(body, text="Положение листа", padding=10)
+        controls.pack(side="right", fill="y", padx=(10, 0))
+        controls.configure(width=250)
+        controls.pack_propagate(False)
+
+        self.sheet_var = tk.StringVar()
+        sheet_labels = [
+            f"Лист {sheet_id}  (PDF стр. {page_number})"
+            for sheet_id, page_number in zip(preview.sheet_numbers, preview.page_numbers)
+        ]
+        self.sheet_combo = ttk.Combobox(
+            controls, textvariable=self.sheet_var, values=sheet_labels,
+            state="readonly", width=27,
+        )
+        self.sheet_combo.pack(fill="x", pady=(3, 12))
+        self.sheet_combo.current(0)
+        self.sheet_combo.bind("<<ComboboxSelected>>", self._sheet_changed)
+
+        ttk.Label(controls, text="Смещение относительно автоматики, пиксели:").pack(anchor="w", pady=(0, 7))
+        self.dx_var = tk.StringVar(value="0")
+        self.dy_var = tk.StringVar(value="0")
+        ttk.Label(controls, text="ΔX — вправо / влево").pack(anchor="w")
+        x_spin = ttk.Spinbox(
+            controls, from_=-100000, to=100000, increment=1,
+            textvariable=self.dx_var, width=12, command=self._apply_controls,
+        )
+        x_spin.pack(anchor="w", pady=(2, 8))
+        ttk.Label(controls, text="ΔY — вниз / вверх").pack(anchor="w")
+        y_spin = ttk.Spinbox(
+            controls, from_=-100000, to=100000, increment=1,
+            textvariable=self.dy_var, width=12, command=self._apply_controls,
+        )
+        y_spin.pack(anchor="w", pady=(2, 5))
+        for widget in (x_spin, y_spin):
+            widget.bind("<Return>", self._apply_controls)
+            widget.bind("<FocusOut>", self._apply_controls)
+
+        ttk.Separator(controls).pack(fill="x", pady=10)
+        ttk.Label(controls, text="Перемещение по X").pack(anchor="w")
+        x_row = ttk.Frame(controls)
+        x_row.pack(fill="x", pady=(4, 9))
+        for label, amount in (("−10", -10), ("−1", -1), ("+1", 1), ("+10", 10)):
+            ttk.Button(
+                x_row, text=label, width=5,
+                command=lambda value=amount: self._nudge(0, value),
+            ).pack(side="left", expand=True, padx=1)
+
+        ttk.Label(controls, text="Перемещение по Y").pack(anchor="w")
+        y_row = ttk.Frame(controls)
+        y_row.pack(fill="x", pady=(4, 9))
+        for label, amount in (("−10", -10), ("−1", -1), ("+1", 1), ("+10", 10)):
+            ttk.Button(
+                y_row, text=label, width=5,
+                command=lambda value=amount: self._nudge(1, value),
+            ).pack(side="left", expand=True, padx=1)
+
+        ttk.Separator(controls).pack(fill="x", pady=10)
+        ttk.Button(controls, text="Сбросить смещение листа", command=self._reset_selected).pack(fill="x")
+        ttk.Button(controls, text="Сбросить все смещения", command=self._reset_all).pack(fill="x", pady=(6, 0))
+        ttk.Label(
+            controls,
+            text="Синим выделен выбранный лист. Изменения задаются в пикселях исходного изображения.",
+            wraplength=220, foreground="#555555",
+        ).pack(anchor="w", pady=(12, 0))
+
+        footer = ttk.Frame(self, padding=(10, 5, 10, 9))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="Отмена", command=self.close).pack(side="right")
+        ttk.Button(
+            footer, text="Собрать итоговое изображение",
+            command=self.accept,
+        ).pack(side="right", padx=(0, 8))
+
+        self._render_canvas()
+        self.after(120, self.fit_image)
+
+    def _layout_components(self):
+        count = len(self.positions)
+        components = self.preview.components or [list(range(count))]
+        display_positions = [None] * count
+        cursor_y = 24
+        total_width = 0
+        for component in components:
+            if not component:
+                continue
+            min_x = min(self.positions[i][0] for i in component)
+            min_y = min(self.positions[i][1] for i in component)
+            max_x = max(self.positions[i][0] + self.preview.panels[i].shape[1] for i in component)
+            max_y = max(self.positions[i][1] + self.preview.panels[i].shape[0] for i in component)
+            for i in component:
+                x, y = self.positions[i]
+                display_positions[i] = (x - min_x + 24, y - min_y + cursor_y)
+            total_width = max(total_width, max_x - min_x + 48)
+            cursor_y += max_y - min_y + 72
+        for i, value in enumerate(display_positions):
+            if value is None:
+                display_positions[i] = (24, cursor_y)
+                cursor_y += self.preview.panels[i].shape[0] + 48
+        return display_positions, max(1, total_width), max(1, cursor_y + 24)
+
+    def _display_xy(self, index):
+        x, y = self.display_base_positions[index]
+        dx, dy = self.deltas[index]
+        return (int(round((x + dx) * self.zoom)), int(round((y + dy) * self.zoom)))
+
+    def _render_canvas(self):
+        self.canvas.delete("all")
+        self._photos = []
+        self._canvas_items = {}
+        for index, panel in enumerate(self.preview.panels):
+            rgb = np.asarray(panel)[:, :, ::-1]
+            original = Image.fromarray(rgb)
+            width = max(1, int(round(original.width * self.zoom)))
+            height = max(1, int(round(original.height * self.zoom)))
+            resampling = Image.Resampling.LANCZOS if self.zoom < 1 else Image.Resampling.NEAREST
+            shown = original.resize((width, height), resampling)
+            shown_array = np.asarray(shown)
+            alpha = np.where(np.min(shown_array, axis=2) < 248, 255, 0).astype(np.uint8)
+            rgba = np.dstack((shown_array, alpha))
+            photo = ImageTk.PhotoImage(Image.fromarray(rgba))
+            self._photos.append(photo)
+            x, y = self._display_xy(index)
+            image_id = self.canvas.create_image(
+                x, y, anchor="nw", image=photo, tags=("sheet", f"sheet_{index}"),
+            )
+            self._canvas_items[index] = {
+                "image": image_id,
+                "width": width,
+                "height": height,
+            }
+        for index, panel in enumerate(self.preview.panels):
+            x, y = self._display_xy(index)
+            width = self._canvas_items[index]["width"]
+            height = self._canvas_items[index]["height"]
+            sheet_id = self.preview.sheet_numbers[index]
+            page_number = self.preview.page_numbers[index]
+            color = "#1769d2" if index == self.selected_index else "#777777"
+            frame_id = self.canvas.create_rectangle(
+                x, y, x + width, y + height,
+                outline=color, width=3 if index == self.selected_index else 1,
+                tags=("overlay", f"sheet_{index}"),
+            )
+            label_id = self.canvas.create_text(
+                x + 7, y + 6, anchor="nw",
+                text=f"Лист {sheet_id}  /  PDF {page_number}",
+                fill=color, font=("Segoe UI", 10, "bold"),
+                tags=("overlay", f"sheet_{index}"),
+            )
+            self._canvas_items[index]["frame"] = frame_id
+            self._canvas_items[index]["label"] = label_id
+        self.canvas.configure(
+            scrollregion=(0, 0, int(self.layout_width * self.zoom + 48),
+                          int(self.layout_height * self.zoom + 48)),
+        )
+        self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
+
+    def fit_image(self):
+        self.update_idletasks()
+        available_width = max(350, self.canvas.winfo_width() - 20)
+        available_height = max(250, self.canvas.winfo_height() - 20)
+        self.zoom = min(
+            1.0,
+            available_width / max(1, self.layout_width),
+            available_height / max(1, self.layout_height),
+        )
+        self.zoom = max(0.025, self.zoom)
+        self._render_canvas()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+
+    def change_zoom(self, factor):
+        self.zoom = min(4.0, max(0.025, self.zoom * factor))
+        self._render_canvas()
+
+    def _on_ctrl_wheel(self, event):
+        self.change_zoom(1.2 if event.delta > 0 else 0.83)
+
+    def _move_items(self, index):
+        if index not in self._canvas_items:
+            return
+        x, y = self._display_xy(index)
+        items = self._canvas_items[index]
+        width, height = items["width"], items["height"]
+        self.canvas.coords(items["image"], x, y)
+        self.canvas.coords(items["frame"], x, y, x + width, y + height)
+        self.canvas.coords(items["label"], x + 7, y + 6)
+        self.canvas.configure(
+            scrollregion=(
+                0, 0,
+                max(int(self.layout_width * self.zoom + 48), x + width + 48),
+                max(int(self.layout_height * self.zoom + 48), y + height + 48),
+            )
+        )
+
+    def _highlight_selection(self):
+        for index, items in self._canvas_items.items():
+            color = "#1769d2" if index == self.selected_index else "#777777"
+            self.canvas.itemconfigure(
+                items["frame"], outline=color,
+                width=3 if index == self.selected_index else 1,
+            )
+            self.canvas.itemconfigure(items["label"], fill=color)
+
+    def _select_index(self, index):
+        if not 0 <= index < len(self.positions):
+            return
+        self.selected_index = index
+        self._syncing_controls = True
+        try:
+            self.sheet_combo.current(index)
+            self.dx_var.set(str(self.deltas[index][0]))
+            self.dy_var.set(str(self.deltas[index][1]))
+        finally:
+            self._syncing_controls = False
+        self._highlight_selection()
+
+    def _sheet_changed(self, _event=None):
+        self._select_index(self.sheet_combo.current())
+
+    def _apply_controls(self, _event=None):
+        if self._syncing_controls:
+            return
+        try:
+            dx = int(self.dx_var.get())
+            dy = int(self.dy_var.get())
+        except (TypeError, ValueError):
+            return
+        self.deltas[self.selected_index] = [dx, dy]
+        self._move_items(self.selected_index)
+
+    def _nudge(self, axis, amount):
+        self.deltas[self.selected_index][axis] += int(amount)
+        self._syncing_controls = True
+        try:
+            self.dx_var.set(str(self.deltas[self.selected_index][0]))
+            self.dy_var.set(str(self.deltas[self.selected_index][1]))
+        finally:
+            self._syncing_controls = False
+        self._move_items(self.selected_index)
+
+    def _reset_selected(self):
+        self.deltas[self.selected_index] = [0, 0]
+        self._refresh_controls()
+
+    def _reset_all(self):
+        self.deltas = [[0, 0] for _ in self.deltas]
+        self._refresh_controls()
+        for index in range(len(self.deltas)):
+            self._move_items(index)
+
+    def _refresh_controls(self):
+        self._syncing_controls = True
+        try:
+            self.dx_var.set(str(self.deltas[self.selected_index][0]))
+            self.dy_var.set(str(self.deltas[self.selected_index][1]))
+        finally:
+            self._syncing_controls = False
+        self._move_items(self.selected_index)
+
+    def _drag_start(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        closest = self.canvas.find_closest(x, y)
+        if not closest:
+            return
+        tags = self.canvas.gettags(closest[0])
+        sheet_tag = next((tag for tag in tags if tag.startswith("sheet_")), None)
+        if sheet_tag is None:
+            return
+        index = int(sheet_tag.split("_", 1)[1])
+        self._select_index(index)
+        self._drag_state = (
+            index, x, y, self.deltas[index][0], self.deltas[index][1],
+        )
+
+    def _drag_motion(self, event):
+        if self._drag_state is None:
+            return
+        index, start_x, start_y, start_dx, start_dy = self._drag_state
+        current_x = self.canvas.canvasx(event.x)
+        current_y = self.canvas.canvasy(event.y)
+        dx = start_dx + int(round((current_x - start_x) / max(self.zoom, 1e-6)))
+        dy = start_dy + int(round((current_y - start_y) / max(self.zoom, 1e-6)))
+        self.deltas[index] = [dx, dy]
+        self._syncing_controls = True
+        try:
+            self.dx_var.set(str(dx))
+            self.dy_var.set(str(dy))
+        finally:
+            self._syncing_controls = False
+        self._move_items(index)
+
+    def _drag_end(self, _event):
+        self._drag_state = None
+
+    def accept(self):
+        final_positions = [
+            (base[0] + delta[0], base[1] + delta[1])
+            for base, delta in zip(self.positions, self.deltas)
+        ]
+        try:
+            self.on_accept(final_positions)
+        except Exception as exc:
+            messagebox.showerror("Не удалось начать сборку", str(exc), parent=self)
+            return
+        self.close()
+
+    def close(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class PDFMapStitcherApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -390,6 +773,7 @@ class PDFMapStitcherApp(tk.Tk):
         self.auto_running = False
         self.manual_section_visible = False
         self.last_output = None
+        self.pending_build_options = None
 
         self._build_ui()
         self.start_page.trace_add("write", self._on_range_changed)
@@ -562,7 +946,7 @@ class PDFMapStitcherApp(tk.Tk):
 
         action_row = ttk.Frame(root)
         action_row.pack(fill="x", pady=(4, 8))
-        self.build_button = ttk.Button(action_row, text="Собрать схему", command=self.start_build, state="disabled")
+        self.build_button = ttk.Button(action_row, text="Предварительный просмотр", command=self.start_build, state="disabled")
         self.build_button.pack(side="left")
         self.open_button = ttk.Button(action_row, text="Открыть итоговое изображение", command=self.open_output, state="disabled")
         self.open_button.pack(side="left", padx=(8, 0))
@@ -899,6 +1283,7 @@ class PDFMapStitcherApp(tk.Tk):
         MultiRectSelector(self, crop, start, save_cells, max_sheet_number=end - start + 1)
 
     def start_build(self):
+        """Calculate the automatic layout and open the interactive review window."""
         try:
             start, end, dpi = self._get_range()
             if not self.output_dir.get():
@@ -923,32 +1308,63 @@ class PDFMapStitcherApp(tk.Tk):
         self.open_button.configure(state="disabled")
         self.progress.start(12)
         self._append_log("=" * 60)
-        self._append_log("Начата сборка. Взаимное расположение листов определяется по мини-схеме, а точные смещения уточняются по совпадающим пикселям и геометрии стыков.")
+        self._append_log("Рассчитывается предварительная раскладка. Итоговое изображение пока не создаётся.")
 
-        pdf_path = self.pdf_path.get()
-        output_dir = self.output_dir.get()
-        mini_rect = tuple(self.calibration_rect)
-        remove_minimap = bool(self.remove_minimap.get())
-        remove_seam_lines = bool(self.remove_seam_lines.get())
-        sheet_cells = list(self.manual_cells)
-        sheet_numbers = [int(v) for v in sheet_numbers]
-        self._append_log(f"Используются ячейки мини-схемы: {len(sheet_cells)}")
+        self.pending_build_options = {
+            "pdf_path": self.pdf_path.get(),
+            "start_page": start,
+            "end_page": end,
+            "mini_rect": tuple(self.calibration_rect),
+            "output_dir": self.output_dir.get(),
+            "dpi": dpi,
+            "remove_minimap": bool(self.remove_minimap.get()),
+            "remove_seam_lines": bool(self.remove_seam_lines.get()),
+            "sheet_cells": list(self.manual_cells),
+            "page_sheet_numbers": [int(v) for v in sheet_numbers],
+            "minimap_method": self.minimap_method,
+            "page_minimap_rects": self.page_minimap_rects,
+        }
+        self._append_log(f"Используются ячейки мини-схемы: {len(self.manual_cells)}")
         self._append_log(f"Назначение страниц листам: {sheet_numbers}")
+
+        preview_options = dict(self.pending_build_options)
+        preview_options["preview_only"] = True
 
         def worker():
             try:
                 result = assemble_pdf(
-                    pdf_path, start, end, mini_rect,
-                    output_dir, dpi=dpi,
-                    remove_minimap=remove_minimap,
-                    remove_seam_lines=remove_seam_lines,
+                    **preview_options,
                     log=lambda msg: self.event_queue.put(("log", msg)),
-                    crop_rect=None,
-                    sheet_cells=sheet_cells,
-                    page_sheet_numbers=sheet_numbers,
-                    crop_reference_page=None,
-                    minimap_method=self.minimap_method,
-                    page_minimap_rects=self.page_minimap_rects,
+                )
+                self.event_queue.put(("preview", result))
+            except Exception as exc:
+                self.event_queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self.poll_queue)
+
+    def start_final_build(self, position_overrides):
+        """Run final cleanup and raster assembly with positions approved by the user."""
+        if not self.pending_build_options:
+            raise RuntimeError("Параметры предварительной сборки устарели. Запустите предварительный просмотр ещё раз.")
+        options = dict(self.pending_build_options)
+        options["position_overrides"] = [
+            (int(value[0]), int(value[1])) for value in position_overrides
+        ]
+
+        self.build_button.configure(state="disabled")
+        self.open_button.configure(state="disabled")
+        self.progress.start(12)
+        self._append_log("=" * 60)
+        self._append_log("Начата финальная сборка с утверждёнными пользователем координатами.")
+        for sheet_number, position in zip(options["page_sheet_numbers"], options["position_overrides"]):
+            self._append_log(f"Лист {sheet_number}: координаты после предпросмотра ({position[0]}, {position[1]}) px.")
+
+        def worker():
+            try:
+                result = assemble_pdf(
+                    **options,
+                    log=lambda msg: self.event_queue.put(("log", msg)),
                 )
                 self.event_queue.put(("done", result))
             except Exception as exc:
@@ -963,6 +1379,11 @@ class PDFMapStitcherApp(tk.Tk):
                 kind, payload = self.event_queue.get_nowait()
                 if kind == "log":
                     self._append_log(payload)
+                elif kind == "preview":
+                    self.progress.stop()
+                    self.build_button.configure(state="normal")
+                    self._append_log("Предварительная раскладка готова. Проверьте и при необходимости скорректируйте положение листов.")
+                    LayoutPreviewWindow(self, payload, self.start_final_build)
                 elif kind == "done":
                     self.progress.stop()
                     self.build_button.configure(state="normal")
@@ -983,6 +1404,7 @@ class PDFMapStitcherApp(tk.Tk):
                         self._append_log(f"Итоговый файл: {payload.output_path}")
                     self._append_log("Диагностические изображения: " + "; ".join(debug_paths))
                     self._append_log(f"Отчёт: {payload.report_path}")
+                    self.pending_build_options = None
                     files_text = "\n\n".join(output_paths)
                     if len(output_groups) > 1:
                         summary = f"Создано отдельных изображений: {len(output_groups)}.\n"
@@ -998,7 +1420,7 @@ class PDFMapStitcherApp(tk.Tk):
                     self.progress.stop()
                     self.build_button.configure(state="normal")
                     self._append_log("ОШИБКА: " + payload)
-                    messagebox.showerror("Сборка не выполнена", payload)
+                    messagebox.showerror("Операция не выполнена", payload)
         except queue.Empty:
             pass
         if str(self.build_button["state"]) == "disabled":
