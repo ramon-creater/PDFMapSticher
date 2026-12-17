@@ -1377,14 +1377,19 @@ class PDFMapStitcherApp(tk.Tk):
         auto_frame = ttk.LabelFrame(root, text="3. Распознавание мини-схемы", padding=10)
         self.auto_frame = auto_frame
         auto_frame.pack(fill="x", pady=(0, 8))
+        # Keep the primary status/button pair and secondary action button in
+        # separate full-width rows. Mixing left/right/top pack sides in the
+        # same parent can leave the lower row with only the remaining cavity.
+        self.auto_main_row = ttk.Frame(auto_frame)
+        self.auto_main_row.pack(side="top", fill="x")
         self.auto_status_label = ttk.Label(
-            auto_frame,
+            self.auto_main_row,
             text="Сначала выберите PDF и диапазон страниц, затем запустите распознавание кнопкой.",
             foreground="#555555", wraplength=650
         )
         self.auto_status_label.pack(side="left", fill="x", expand=True)
         self.auto_button = ttk.Button(
-            auto_frame, text="Распознать мини-схему", command=self._start_auto_detection, state="disabled"
+            self.auto_main_row, text="Распознать мини-схему", command=self._start_auto_detection, state="disabled"
         )
         self.auto_button.pack(side="right", padx=(10, 0))
         # Secondary actions live on their own full-width row. Keeping the
