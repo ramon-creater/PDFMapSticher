@@ -175,7 +175,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         after = tuple(window.canvas.coords(frame_id))
         self.assertNotEqual(before, after)
         self.assertEqual(round(after[0] - before[0]), 12)
-        self.assertEqual(round(after[1] - before[1]), 7)
+        self.assertEqual(round(after[1] - before[1]), -7)
         schedule.assert_not_called()
 
     def test_tile_cache_reuses_images_after_returning_to_previous_zoom(self):

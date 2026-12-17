@@ -788,10 +788,23 @@ class LayoutPreviewWindow(tk.Toplevel):
                 tags=("rendered", "overlay", f"sheet_{index}"),
             )
 
+        coverage = (
+            min(tile_left for _image_id, tile_left, _tile_top in tile_items),
+            min(tile_top for _image_id, _tile_left, tile_top in tile_items),
+            max(
+                min(panel_width, tile_left + tile_size)
+                for _image_id, tile_left, _tile_top in tile_items
+            ),
+            max(
+                min(panel_height, tile_top + tile_size)
+                for _image_id, _tile_left, tile_top in tile_items
+            ),
+        )
         self._canvas_items[index] = {
             "tiles": tile_items,
             "frame": frame_id,
             "label": label_id,
+            "coverage": coverage,
         }
         self._panel_photo_refs[index] = photo_refs
         return True
@@ -810,6 +823,31 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._panel_photo_refs.pop(index, None)
         self._render_panel(index, self._current_render_bounds())
         self._sync_visible_photo_refs()
+
+    def _panel_needs_refresh(self, index):
+        """Check whether the current visible crop is still covered by its tiles."""
+        items = self._canvas_items.get(index)
+        if items is None:
+            return True
+
+        render_left, render_top, render_right, render_bottom = self._current_render_bounds()
+        x, y, right, bottom = self._panel_canvas_bounds(index)
+        if (right <= render_left or x >= render_right
+                or bottom <= render_top or y >= render_bottom):
+            return False
+
+        panel_width, panel_height = self._panel_sizes[index]
+        needed = (
+            max(0, int(math.floor((render_left - x) / self.zoom))),
+            max(0, int(math.floor((render_top - y) / self.zoom))),
+            min(panel_width, int(math.ceil((render_right - x) / self.zoom))),
+            min(panel_height, int(math.ceil((render_bottom - y) / self.zoom))),
+        )
+        covered = items["coverage"]
+        return (
+            needed[0] < covered[0] or needed[1] < covered[1]
+            or needed[2] > covered[2] or needed[3] > covered[3]
+        )
 
     def _render_visible_canvas(self):
         """Draw visible panels as cached tiles, leaving off-screen panels unrendered."""
@@ -926,7 +964,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._nudge(*movement)
         return "break"
 
-    def _move_items(self, index, update_scrollregion=True, refresh_image=False):
+    def _move_items(
+        self, index, update_scrollregion=True,
+        refresh_image=False, check_coverage=False,
+    ):
         """Move existing Canvas objects immediately; do not rebuild their bitmaps."""
         x, y = self._display_xy(index)
         items = self._canvas_items.get(index)
@@ -941,13 +982,11 @@ class LayoutPreviewWindow(tk.Toplevel):
             self.canvas.coords(items["frame"], x, y, right, bottom)
             if items["label"] is not None:
                 self.canvas.coords(items["label"], x + 7, y + 6)
-        elif refresh_image:
-            # A sheet selected in the combo box may have been off-screen.
-            self._render_panel(index, self._current_render_bounds())
-
         if update_scrollregion:
             self._update_scrollregion()
-        if refresh_image:
+        if refresh_image or (
+            check_coverage and self._panel_needs_refresh(index)
+        ):
             self._rerender_panel(index)
 
     def _highlight_selection(self):
@@ -985,7 +1024,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         except (TypeError, ValueError):
             return
         self.deltas[self.selected_index] = [dx, dy]
-        self._move_items(self.selected_index, refresh_image=True)
+        self._move_items(self.selected_index, check_coverage=True)
 
     def _nudge(self, axis, amount):
         self.deltas[self.selected_index][axis] += int(amount)
@@ -995,7 +1034,7 @@ class LayoutPreviewWindow(tk.Toplevel):
             self.dy_var.set(str(self.deltas[self.selected_index][1]))
         finally:
             self._syncing_controls = False
-        self._move_items(self.selected_index, refresh_image=True)
+        self._move_items(self.selected_index, check_coverage=True)
 
     def _reset_selected(self):
         self.deltas[self.selected_index] = [0, 0]
@@ -1017,7 +1056,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         finally:
             self._syncing_controls = False
         if update_canvas:
-            self._move_items(self.selected_index)
+            self._move_items(self.selected_index, check_coverage=True)
 
     def _drag_start(self, event):
         x = self.canvas.canvasx(event.x)
