@@ -29,6 +29,51 @@ def scheme_sheet_numbers(start_page: int, end_page: int) -> list[int]:
     return list(range(1, end_page - start_page + 2))
 
 
+def _capture_canvas_zoom_anchor(canvas, anchor=None):
+    """Capture the canvas-space point that must remain under a screen point."""
+    if anchor is None:
+        anchor = (max(1, canvas.winfo_width()) / 2.0,
+                  max(1, canvas.winfo_height()) / 2.0)
+    screen_x, screen_y = float(anchor[0]), float(anchor[1])
+    return (
+        (screen_x, screen_y),
+        (float(canvas.canvasx(screen_x)), float(canvas.canvasy(screen_y))),
+    )
+
+
+def _restore_canvas_zoom_anchor(canvas, anchor, canvas_point, scale_ratio):
+    """Restore a zoom anchor after the canvas scrollregion has been recalculated."""
+    screen_x, screen_y = anchor
+    target_x = float(canvas_point[0]) * float(scale_ratio) - screen_x
+    target_y = float(canvas_point[1]) * float(scale_ratio) - screen_y
+    try:
+        region = tuple(float(value) for value in canvas.cget("scrollregion").split())
+        if len(region) != 4:
+            return
+        left, top, right, bottom = region
+        width = max(1.0, right - left)
+        height = max(1.0, bottom - top)
+
+        for axis, target, start, extent, view_method, coord_method in (
+            ("x", target_x, left, width, canvas.xview_moveto, canvas.canvasx),
+            ("y", target_y, top, height, canvas.yview_moveto, canvas.canvasy),
+        ):
+            fraction = min(1.0, max(0.0, (target - start) / extent))
+            # Tk clamps the requested view when the image does not fill the
+            # viewport. Read back the actual origin and correct for rounding.
+            for _ in range(2):
+                view_method(fraction)
+                canvas.update_idletasks()
+                actual = float(coord_method(0))
+                difference = target - actual
+                if abs(difference) <= 0.75:
+                    break
+                fraction = min(1.0, max(0.0, fraction + difference / extent))
+    except (tk.TclError, ValueError, TypeError):
+        return
+
+
+
 class _ZoomableImageWindow(tk.Toplevel):
     """Scrollable image canvas with fixed, always-visible toolbar and footer."""
     def __init__(self, parent, image, title, initial_zoom=1.0,
@@ -108,8 +153,8 @@ class _ZoomableImageWindow(tk.Toplevel):
         self.minsize(min(760, win_w), min(540, win_h))
         self.render_image()
         self.canvas.bind("<Control-MouseWheel>", self.on_ctrl_wheel)
-        self.canvas.bind("<Control-Button-4>", lambda e: self.change_zoom(1.25))
-        self.canvas.bind("<Control-Button-5>", lambda e: self.change_zoom(0.8))
+        self.canvas.bind("<Control-Button-4>", lambda e: self.change_zoom(1.25, anchor=(e.x, e.y)))
+        self.canvas.bind("<Control-Button-5>", lambda e: self.change_zoom(0.8, anchor=(e.x, e.y)))
 
     def render_image(self):
         width = max(1, int(round(self.pil_original.width * self.zoom)))
@@ -124,9 +169,17 @@ class _ZoomableImageWindow(tk.Toplevel):
         if hasattr(self, "redraw_overlays"):
             self.redraw_overlays()
 
-    def change_zoom(self, factor):
-        self.zoom = min(8.0, max(0.35, self.zoom * factor))
+    def change_zoom(self, factor, anchor=None):
+        old_zoom = self.zoom
+        new_zoom = min(8.0, max(0.35, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-9:
+            return
+        anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
+        self.zoom = new_zoom
         self.render_image()
+        _restore_canvas_zoom_anchor(
+            self.canvas, anchor_screen, anchor_canvas, self.zoom / old_zoom
+        )
 
     def fit_image(self):
         self.update_idletasks()
@@ -139,7 +192,10 @@ class _ZoomableImageWindow(tk.Toplevel):
         self.canvas.yview_moveto(0)
 
     def on_ctrl_wheel(self, event):
-        self.change_zoom(1.2 if event.delta > 0 else 0.83)
+        self.change_zoom(
+            1.2 if event.delta > 0 else 0.83,
+            anchor=(event.x, event.y),
+        )
 
     def image_coords(self, event):
         x = self.canvas.canvasx(event.x) / self.zoom
@@ -895,21 +951,35 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.yview_moveto(0)
         self._schedule_render(0)
 
-    def change_zoom(self, factor):
-        self.zoom = min(self._max_zoom, max(0.025, self.zoom * factor))
+    def change_zoom(self, factor, anchor=None):
+        old_zoom = self.zoom
+        new_zoom = min(self._max_zoom, max(0.025, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-9:
+            return
+        anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
+        self.zoom = new_zoom
         self._update_scrollregion()
+        _restore_canvas_zoom_anchor(
+            self.canvas, anchor_screen, anchor_canvas, self.zoom / old_zoom
+        )
         self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
         self._schedule_render()
 
     def _on_mouse_wheel(self, event):
-        """Zoom in/out with the mouse wheel over the layout canvas."""
+        """Zoom in/out while keeping the image point below the cursor fixed."""
         delta = int(getattr(event, "delta", 0) or 0)
         if delta:
-            self.change_zoom(1.15 if delta > 0 else (1.0 / 1.15))
+            self.change_zoom(
+                1.15 if delta > 0 else (1.0 / 1.15),
+                anchor=(event.x, event.y),
+            )
         return "break"
 
-    def _on_mouse_wheel_step(self, _event, direction):
-        self.change_zoom(1.15 if direction > 0 else (1.0 / 1.15))
+    def _on_mouse_wheel_step(self, event, direction):
+        self.change_zoom(
+            1.15 if direction > 0 else (1.0 / 1.15),
+            anchor=(event.x, event.y),
+        )
         return "break"
 
     def _toggle_fullscreen(self, _event=None):
@@ -1169,6 +1239,7 @@ class PDFMapStitcherApp(tk.Tk):
         self.pending_auto_signature = None
         self.auto_running = False
         self.manual_section_visible = False
+        self.assisted_minimap_rect = None
         self.last_output = None
         self.pending_build_options = None
 
@@ -1212,12 +1283,16 @@ class PDFMapStitcherApp(tk.Tk):
         self.page_minimap_rects = None
         self.manual_cells_pdf = None
         self.manual_cells_start = None
+        self.assisted_minimap_rect = None
+        self.assist_button.pack_forget()
         self.calibration_label.configure(text="Мини-схема не выбрана", foreground="#9a4b00")
         self.cells_label.configure(text="Номера листов не размечены", foreground="#9a4b00")
         self.build_button.configure(state="disabled")
         self.manual_frame.pack_forget()
         self.manual_section_visible = False
         self.manual_toggle_button.pack_forget()
+        self.assist_button.pack_forget()
+        self.assist_button.configure(state="disabled")
 
         if self.auto_running:
             # The running worker is allowed to finish, but its stale result will
@@ -1256,7 +1331,9 @@ class PDFMapStitcherApp(tk.Tk):
         ttk.Label(root, text=APP_TITLE, font=("Segoe UI", 18, "bold")).pack(anchor="w")
         ttk.Label(
             root,
-            text="Выберите PDF, задайте диапазон страниц и нажмите «Распознать мини-схему». Ручная разметка появится только в том случае, если автоматическое распознавание не удастся.",
+            text=("Выберите PDF и диапазон страниц. Сначала приложение распознает мини-схему автоматически; "
+                  "при неудаче предложит выделить ее область на первой странице и повторит распознавание. "
+                  "Полная ручная разметка листов потребуется только при второй неудаче."),
             wraplength=870, foreground="#444444",
         ).pack(anchor="w", pady=(4, 12))
 
@@ -1288,6 +1365,7 @@ class PDFMapStitcherApp(tk.Tk):
             variable=self.remove_seam_lines,
         ).pack(anchor="w", pady=(4, 0))
         auto_frame = ttk.LabelFrame(root, text="3. Распознавание мини-схемы", padding=10)
+        self.auto_frame = auto_frame
         auto_frame.pack(fill="x", pady=(0, 8))
         self.auto_status_label = ttk.Label(
             auto_frame,
@@ -1299,11 +1377,19 @@ class PDFMapStitcherApp(tk.Tk):
             auto_frame, text="Распознать мини-схему", command=self._start_auto_detection, state="disabled"
         )
         self.auto_button.pack(side="right", padx=(10, 0))
+        self.assist_button = ttk.Button(
+            auto_frame,
+            text="Выделить область мини-схемы...",
+            command=self._select_minimap_for_assisted_auto,
+            state="disabled",
+        )
         self.manual_toggle_button = ttk.Button(
             auto_frame, text="Скрыть ручную настройку", command=self.toggle_manual_section, state="normal"
         )
-        # Keep manual controls completely out of the default workflow. They are
-        # shown only when automatic recognition needs operator input.
+        # The intermediate ROI-assistance button is shown only when the
+        # location-independent automatic search cannot identify the mini-map.
+        # Full manual sheet marking remains the final fallback.
+
 
         self.manual_frame = ttk.LabelFrame(
             root, text="Ручная настройка мини-схемы", padding=10
@@ -1393,6 +1479,8 @@ class PDFMapStitcherApp(tk.Tk):
         self.page_minimap_rects = None
         self.manual_cells_pdf = None
         self.manual_cells_start = None
+        self.assisted_minimap_rect = None
+        self.assist_button.pack_forget()
         self.calibration_label.configure(text="Мини-схема не выбрана", foreground="#9a4b00")
         self.cells_label.configure(text="Номера листов не размечены", foreground="#9a4b00")
         self.manual_frame.pack_forget()
@@ -1408,8 +1496,41 @@ class PDFMapStitcherApp(tk.Tk):
                 foreground="#805500",
             )
 
-    def _start_auto_detection(self):
-        """Run calibration only after the user explicitly requests it."""
+    def _select_minimap_for_assisted_auto(self):
+        """Let the user identify only the mini-map area before retrying automatic mapping."""
+        try:
+            start, _end, dpi = self._get_range()
+            doc = fitz.open(self.pdf_path.get())
+            try:
+                image = load_page_image(doc[start - 1], dpi=dpi)
+            finally:
+                doc.close()
+        except Exception as exc:
+            messagebox.showerror("Невозможно открыть страницу", str(exc), parent=self)
+            return
+
+        def on_save(rect):
+            self.assisted_minimap_rect = tuple(map(int, rect))
+            self._append_log(
+                "Указана область мини-схемы для повторного автоматического распознавания: "
+                f"x={rect[0]}, y={rect[1]}, w={rect[2]}, h={rect[3]}."
+            )
+            self._start_auto_detection(manual_minimap_rect=self.assisted_minimap_rect)
+
+        RegionSelector(
+            self, image, start, on_save,
+            window_title=f"Область мини-схемы — страница {start}",
+            primary_instruction=(
+                "Выделите прямоугольником ВСЮ мини-схему на первой странице выбранного диапазона. "
+                "Не выделяйте основную карту и не обводите отдельные ячейки."
+            ),
+            secondary_instruction=(
+                "После выделения программа сама найдёт ячейки, их расположение и активный лист на каждой странице."
+            ),
+        )
+
+    def _start_auto_detection(self, manual_minimap_rect=None):
+        """Run either full automatic detection or the user-guided ROI retry."""
         if not self.pdf_path.get():
             return
         if self.page_count < 1:
@@ -1427,19 +1548,33 @@ class PDFMapStitcherApp(tk.Tk):
         if signature == self.auto_signature or self.auto_running:
             return
 
+        manual_roi = (
+            tuple(map(int, manual_minimap_rect))
+            if manual_minimap_rect is not None else None
+        )
         self.auto_running = True
         self.auto_button.configure(state="disabled", text="Распознавание...")
+        self.assist_button.configure(state="disabled")
         self.build_button.configure(state="disabled")
         self.manual_frame.pack_forget()
         self.manual_section_visible = False
         self.manual_toggle_button.pack_forget()
         self.auto_status_label.configure(
-            text="Идёт автоматический поиск мини-схемы и сопоставление страниц с ячейками...",
+            text=(
+                "Идёт повторное распознавание по указанной области мини-схемы..."
+                if manual_roi is not None else
+                "Идёт автоматический поиск мини-схемы и сопоставление страниц с ячейками..."
+            ),
             foreground="#805500"
         )
         self.manual_toggle_button.configure(state="disabled")
         self.progress.start(12)
-        self._append_log(f"Автораспознавание: страницы {start}–{end}, DPI {dpi}...")
+        if manual_roi is None:
+            self._append_log(f"Автораспознавание: страницы {start}–{end}, DPI {dpi}...")
+        else:
+            self._append_log(
+                f"Повторное распознавание по выделенной области: страницы {start}–{end}, DPI {dpi}..."
+            )
 
         pdf_path = self.pdf_path.get()
         def worker():
@@ -1447,10 +1582,11 @@ class PDFMapStitcherApp(tk.Tk):
                 result = auto_detect_minimap_mapping(
                     pdf_path, start, end, dpi=dpi,
                     log=lambda msg: self.auto_event_queue.put(("log", msg)),
+                    manual_minimap_rect=manual_roi,
                 )
-                self.auto_event_queue.put(("success", (signature, result)))
+                self.auto_event_queue.put(("success", (signature, result, manual_roi)))
             except Exception as exc:
-                self.auto_event_queue.put(("failure", (signature, str(exc))))
+                self.auto_event_queue.put(("failure", (signature, str(exc), manual_roi)))
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(120, self._poll_auto_queue)
@@ -1462,7 +1598,7 @@ class PDFMapStitcherApp(tk.Tk):
                 if kind == "log":
                     self._append_log(payload)
                 elif kind == "success":
-                    signature, result = payload
+                    signature, result, manual_roi = payload
                     self.auto_running = False
                     try:
                         current_range = self._get_range()
@@ -1484,7 +1620,12 @@ class PDFMapStitcherApp(tk.Tk):
                         continue
                     self.auto_signature = signature
                     self.progress.stop()
-                    self.auto_button.configure(state="disabled", text="Распознано автоматически")
+                    self.auto_button.configure(
+                        state="disabled",
+                        text="Распознано по области" if manual_roi is not None else "Распознано автоматически",
+                    )
+                    self.assist_button.pack_forget()
+                    self.assisted_minimap_rect = None
                     self.calibration_rect = tuple(result["mini_rect"])
                     self.calibration_pdf = self.pdf_path.get()
                     self.calibration_start = signature[1]
@@ -1505,7 +1646,14 @@ class PDFMapStitcherApp(tk.Tk):
                             text=f"Автоматически определено листов: {len(self.manual_cells)}",
                             foreground="#176b2c",
                         )
-                    if result.get("method") == "red_outline_staggered_grid":
+                    if result.get("manual_roi_assisted"):
+                        status_text = (
+                            f"По выделенной области автоматически распознаны все {len(result['page_sheet_numbers'])} страниц "
+                            f"и {result['minimap_cell_count']} ячеек мини-схемы. "
+                            f"Минимальное совпадение шаблона: {result['confidence']['minimum_template_match']:.2f}; "
+                            f"активная ячейка определена методом «{result.get('method')}»."
+                        )
+                    elif result.get("method") == "red_outline_staggered_grid":
                         status_text = (
                             f"Автоматически распознаны мини-схема и страницы диапазона "
                             f"({len(result['page_sheet_numbers'])}); найдены 13 ячеек, сетка совпала на "
@@ -1548,7 +1696,7 @@ class PDFMapStitcherApp(tk.Tk):
                     self._append_log("Автоматическое распознавание завершено успешно.")
                     self._append_log(f"Номера листов по страницам диапазона: {result['page_sheet_numbers']}")
                 elif kind == "failure":
-                    signature, error = payload
+                    signature, error, manual_roi = payload
                     self.auto_running = False
                     try:
                         current_range = self._get_range()
@@ -1572,16 +1720,47 @@ class PDFMapStitcherApp(tk.Tk):
                     self.minimap_method = None
                     self.page_minimap_rects = None
                     self.progress.stop()
-                    self.auto_button.configure(state="normal", text="Повторить распознавание")
-                    self.auto_status_label.configure(
-                        text="Автоматическое распознавание не удалось. Заполните два поля ниже вручную: выберите мини-схему и разметьте ячейки.",
-                        foreground="#9a4b00"
-                    )
-                    self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
-                    self.manual_section_visible = True
-                    self.manual_toggle_button.configure(state="normal", text="Скрыть ручную настройку")
-                    self.manual_toggle_button.pack(side="right", padx=(8, 0))
+                    self.auto_button.configure(state="normal", text="Повторить поиск автоматически")
                     self.build_button.configure(state="disabled")
+                    if manual_roi is None:
+                        # Stage 2: the user marks only the minimap ROI. Cell
+                        # boundaries and page-to-cell assignments are still automatic.
+                        self.manual_frame.pack_forget()
+                        self.manual_section_visible = False
+                        self.manual_toggle_button.pack_forget()
+                        self.assist_button.configure(state="normal")
+                        self.assist_button.pack(side="right", padx=(8, 0))
+                        self.auto_status_label.configure(
+                            text=(
+                                "Автоматический поиск не нашёл мини-схему. "
+                                "Выделите её целиком на первой странице — программа повторно "
+                                "определит ячейки, номера и их положение автоматически."
+                            ),
+                            foreground="#9a4b00",
+                        )
+                    else:
+                        # Stage 3: assisted mapping failed; retain the selected
+                        # ROI so the operator only needs to mark individual sheets.
+                        self.assisted_minimap_rect = tuple(manual_roi)
+                        self.calibration_rect = tuple(manual_roi)
+                        self.calibration_pdf = self.pdf_path.get()
+                        self.calibration_start = signature[1]
+                        self.calibration_label.configure(
+                            text=f"Область мини-схемы выбрана: {manual_roi[2]} × {manual_roi[3]} px",
+                            foreground="#176b2c",
+                        )
+                        self.assist_button.pack_forget()
+                        self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
+                        self.manual_section_visible = True
+                        self.manual_toggle_button.configure(state="normal", text="Скрыть ручную настройку")
+                        self.manual_toggle_button.pack(side="right", padx=(8, 0))
+                        self.auto_status_label.configure(
+                            text=(
+                                "Не удалось автоматически определить ячейки или активные листы даже в выделенной области. "
+                                "Область мини-схемы сохранена; теперь разметьте листы вручную и укажите их номера."
+                            ),
+                            foreground="#9a4b00",
+                        )
                     self._append_log("Автораспознавание не удалось: " + error)
         except queue.Empty:
             pass
@@ -1630,6 +1809,7 @@ class PDFMapStitcherApp(tk.Tk):
             return
 
         def save_rect(rect):
+            self.assisted_minimap_rect = None
             self.calibration_rect = rect
             self.calibration_pdf = self.pdf_path.get()
             self.calibration_start = start
