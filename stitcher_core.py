@@ -3289,6 +3289,302 @@ def _auto_detect_staggered_26_mapping_from_page_rois(
 
 
 
+def _cluster_minimap_rows(boxes: Sequence[SheetBox], median_h: float) -> List[List[SheetBox]]:
+    """Group cell observations into geometric rows using their centres."""
+    rows: List[List[SheetBox]] = []
+    tolerance = max(3.0, 0.48 * float(median_h))
+    for box in sorted(boxes, key=lambda item: (item.center[1], item.center[0])):
+        target = None
+        for row in rows:
+            row_y = float(median([item.center[1] for item in row]))
+            if abs(box.center[1] - row_y) <= tolerance:
+                target = row
+                break
+        if target is None:
+            rows.append([box])
+        else:
+            target.append(box)
+    for row in rows:
+        row.sort(key=lambda item: item.center[0])
+    rows.sort(key=lambda row: median([item.center[1] for item in row]))
+    return rows
+
+
+def _merge_minimap_cell_geometry(
+    page_boxes: Sequence[Sequence[SheetBox]],
+    expected_count: int,
+) -> Tuple[List[SheetBox], dict]:
+    """Fuse cell observations from all pages into one geometric grid model.
+
+    Boxes are only local observations. A cell is represented by the robust
+    median of its observations after every page's mini-map ROI has been
+    aligned and resized to the same canonical coordinate system. Missing
+    borders on one page therefore do not remove a cell from the final model.
+    When the merged observations still leave a clear integer-multiple gap in
+    a row, the missing cell centre is reconstructed from the row pitch.
+    """
+    page_count = len(page_boxes)
+    entries = []
+    per_page_counts = []
+    for page_index, boxes in enumerate(page_boxes):
+        unique = _deduplicate_minimap_boxes(boxes)
+        per_page_counts.append(len(unique))
+        for box in unique:
+            if box.w > 0 and box.h > 0:
+                entries.append((page_index, box))
+
+    if not entries:
+        return [], {
+            "page_box_counts": per_page_counts,
+            "observed_cell_count": 0,
+            "inferred_cell_count": 0,
+            "row_count": 0,
+            "cell_page_support": [],
+        }
+
+    # Cluster in canonical ROI coordinates. A page may contribute at most one
+    # observation to a cluster; this prevents nested contour duplicates from
+    # artificially increasing the support of a cell.
+    clusters = []
+    for page_index, box in sorted(entries, key=lambda item: item[1].w * item[1].h, reverse=True):
+        target = None
+        target_distance = None
+        for cluster in clusters:
+            current = cluster["boxes"]
+            mx = float(median([item.center[0] for _, item in current]))
+            my = float(median([item.center[1] for _, item in current]))
+            mw = float(median([item.w for _, item in current]))
+            mh = float(median([item.h for _, item in current]))
+            size_ok = (
+                0.62 <= box.w / max(mw, 1.0) <= 1.55
+                and 0.62 <= box.h / max(mh, 1.0) <= 1.55
+            )
+            distance = math.hypot(box.center[0] - mx, box.center[1] - my)
+            if size_ok and distance <= 0.42 * max(4.0, min(mw, mh)):
+                if any(existing_page == page_index for existing_page, _ in current):
+                    continue
+                if target is None or distance < target_distance:
+                    target = cluster
+                    target_distance = distance
+        if target is None:
+            clusters.append({"boxes": [(page_index, box)]})
+        else:
+            target["boxes"].append((page_index, box))
+
+    prototypes = []
+    for cluster in clusters:
+        observations = [box for _, box in cluster["boxes"]]
+        prototypes.append(SheetBox(
+            int(round(median([box.x for box in observations]))),
+            int(round(median([box.y for box in observations]))),
+            max(4, int(round(median([box.w for box in observations])))),
+            max(4, int(round(median([box.h for box in observations])))),
+        ))
+
+    med_w = float(median([box.w for box in prototypes]))
+    med_h = float(median([box.h for box in prototypes]))
+    size_consistent = [
+        (cluster, box) for cluster, box in zip(clusters, prototypes)
+        if 0.55 <= box.w / max(med_w, 1.0) <= 1.75
+        and 0.55 <= box.h / max(med_h, 1.0) <= 1.75
+    ]
+
+    # Prefer observations repeated on multiple pages. If this leaves too few
+    # cells, restore single-page observations; later lattice validation and
+    # marker assignment still have to support the resulting geometry.
+    min_support = 2 if page_count >= 3 else 1
+    retained = [
+        (cluster, box) for cluster, box in size_consistent
+        if len({page for page, _ in cluster["boxes"]}) >= min_support
+    ]
+    if len(retained) < expected_count:
+        retained = size_consistent
+    cells = [box for _, box in retained]
+    supports = [
+        len({page for page, _ in cluster["boxes"]})
+        for cluster, _ in retained
+    ]
+
+    observed_count = len(cells)
+    inferred_count = 0
+    if len(cells) < expected_count and cells:
+        rows = _cluster_minimap_rows(cells, med_h)
+        nearest_row_gaps = []
+        for row in rows:
+            if len(row) >= 2:
+                gaps = [
+                    row[index + 1].center[0] - row[index].center[0]
+                    for index in range(len(row) - 1)
+                ]
+                positive = [gap for gap in gaps if gap > 0]
+                if positive:
+                    nearest_row_gaps.append(min(positive))
+        pitch_x = float(np.percentile(nearest_row_gaps, 25)) if nearest_row_gaps else 0.0
+        predictions = []
+        if pitch_x >= 0.45 * med_w:
+            for row in rows:
+                for left, right in zip(row, row[1:]):
+                    gap = right.center[0] - left.center[0]
+                    steps = int(round(gap / pitch_x))
+                    if steps < 2 or steps > 5:
+                        continue
+                    if abs(gap - steps * pitch_x) > 0.22 * pitch_x:
+                        continue
+                    for step in range(1, steps):
+                        predicted_x = left.center[0] + step * pitch_x
+                        predicted_y = float(median([item.center[1] for item in row]))
+                        if any(
+                            math.hypot(item.center[0] - predicted_x,
+                                       item.center[1] - predicted_y) < 0.36 * min(med_w, med_h)
+                            for item in cells
+                        ):
+                            continue
+                        predictions.append((predicted_x, predicted_y, abs(gap - steps * pitch_x)))
+        for predicted_x, predicted_y, residual in sorted(predictions, key=lambda item: item[2]):
+            if len(cells) >= expected_count:
+                break
+            candidate = SheetBox(
+                int(round(predicted_x - med_w / 2.0)),
+                int(round(predicted_y - med_h / 2.0)),
+                max(4, int(round(med_w))),
+                max(4, int(round(med_h))),
+                label="inferred_from_grid",
+            )
+            if any(
+                math.hypot(item.center[0] - candidate.center[0],
+                           item.center[1] - candidate.center[1]) < 0.36 * min(med_w, med_h)
+                for item in cells
+            ):
+                continue
+            cells.append(candidate)
+            supports.append(0)
+            inferred_count += 1
+
+    rows = _cluster_minimap_rows(cells, med_h) if cells else []
+    ordered = [box for row in rows for box in row]
+    ordered_supports = []
+    for box in ordered:
+        if box.label == "inferred_from_grid":
+            ordered_supports.append(0)
+        else:
+            match_index = min(
+                range(len(cells)),
+                key=lambda index: math.hypot(
+                    cells[index].center[0] - box.center[0],
+                    cells[index].center[1] - box.center[1],
+                ),
+            )
+            ordered_supports.append(supports[match_index] if match_index < len(supports) else 0)
+    for index, box in enumerate(ordered):
+        box.label = str(index + 1)
+
+    diagnostics = {
+        "page_box_counts": per_page_counts,
+        "observed_cell_count": int(observed_count),
+        "inferred_cell_count": int(inferred_count),
+        "row_count": int(len(rows)),
+        "cell_page_support": ordered_supports,
+        "minimum_cell_page_support": int(min(ordered_supports)) if ordered_supports else 0,
+        "grid_pitch_x_px": round(float(pitch_x), 3) if cells and 'pitch_x' in locals() else None,
+    }
+    return ordered, diagnostics
+
+
+def _minimap_cross_page_difference_scores(
+    aligned_rois: Sequence[np.ndarray],
+    cells: Sequence[SheetBox],
+) -> Optional[np.ndarray]:
+    """Score page-specific changes inside each geometrically aligned cell.
+
+    Static cell frames, numbers and map content form a per-cell median image.
+    A moving active outline, fill or hatch is an outlier against that median.
+    The method intentionally needs at least three pages; with only two pages
+    the direction of a difference is ambiguous and colour/hatch detectors
+    remain the fallback.
+    """
+    if len(aligned_rois) < 3 or not cells:
+        return None
+    arrays = [_ensure_bgr_u8(image) for image in aligned_rois]
+    height, width = arrays[0].shape[:2]
+    if any(image.shape[:2] != (height, width) for image in arrays):
+        return None
+
+    raw = np.zeros((len(arrays), len(cells)), dtype=np.float64)
+    for cell_index, cell in enumerate(cells):
+        margin_x = max(1, int(round(cell.w * 0.06)))
+        margin_y = max(1, int(round(cell.h * 0.06)))
+        x0 = max(0, cell.x + margin_x)
+        y0 = max(0, cell.y + margin_y)
+        x1 = min(width, cell.x + cell.w - margin_x)
+        y1 = min(height, cell.y + cell.h - margin_y)
+        if x1 - x0 < 5 or y1 - y0 < 5:
+            continue
+
+        patches = []
+        for image in arrays:
+            patch = image[y0:y1, x0:x1]
+            # Mild blur suppresses resampling noise after per-page ROI alignment
+            # while retaining the hatch strokes and marker outlines.
+            patches.append(cv2.GaussianBlur(patch, (3, 3), 0).astype(np.float32))
+        stack = np.stack(patches, axis=0)
+        median_patch = np.median(stack, axis=0)
+        colour_delta = np.mean(np.abs(stack - median_patch[None, :, :, :]), axis=3)
+        gray_stack = np.stack([
+            cv2.cvtColor(patch.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            for patch in patches
+        ], axis=0)
+        gray_median = np.median(gray_stack, axis=0)
+        gray_delta = np.abs(gray_stack - gray_median[None, :, :])
+        colour_changed = np.mean(colour_delta > 25.0, axis=(1, 2))
+        gray_changed = np.mean(gray_delta > 22.0, axis=(1, 2))
+        raw[:, cell_index] = 0.55 * gray_changed + 0.45 * colour_changed
+
+    # Normalize per cell: a naturally busy mini-map cell must not win solely
+    # because it contains more static detail than neighbouring cells.
+    column_median = np.median(raw, axis=0)
+    column_mad = np.median(np.abs(raw - column_median[None, :]), axis=0)
+    scale = np.maximum(0.008, 1.4826 * column_mad)
+    normalized = np.maximum(0.0, (raw - column_median[None, :]) / scale[None, :])
+    return np.nan_to_num(normalized, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _assign_minimap_cells_by_cross_page_difference(
+    difference_scores: np.ndarray,
+) -> Optional[dict]:
+    """Find a one-to-one page/cell mapping from page-specific geometry changes."""
+    scores = np.asarray(difference_scores, dtype=np.float64)
+    if scores.ndim != 2 or scores.shape[0] < 3 or scores.shape[0] > scores.shape[1]:
+        return None
+    assignment = _maximum_weight_unique_assignment(scores)
+    if assignment is None:
+        return None
+    rows = np.arange(scores.shape[0])
+    assigned = scores[rows, assignment]
+    row_best = np.max(scores, axis=1)
+    if scores.shape[1] >= 2:
+        second = np.asarray([
+            np.partition(row, -2)[-2] for row in scores
+        ], dtype=np.float64)
+    else:
+        second = np.zeros(scores.shape[0], dtype=np.float64)
+    shares = assigned / np.maximum(row_best, 0.25)
+    margins = assigned - second
+    confident = bool(
+        len(set(assignment)) == len(assignment)
+        and float(np.min(assigned)) >= 1.0
+        and float(np.min(shares)) >= 0.62
+        and float(np.min(margins)) >= 0.55
+    )
+    return {
+        "assigned_indices": [int(value) for value in assignment],
+        "assigned_scores": [float(value) for value in assigned],
+        "assignment_shares": [float(value) for value in shares],
+        "minimum_assignment_share": float(np.min(shares)),
+        "minimum_score_margin": float(np.min(margins)),
+        "confidence": confident,
+    }
+
+
 def _auto_detect_mapping_from_selected_minimap_roi(
     images: Sequence[np.ndarray],
     start_page: int,
@@ -3297,11 +3593,12 @@ def _auto_detect_mapping_from_selected_minimap_roi(
     manual_minimap_rect: Sequence[int],
     log: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    """Use a user-selected first-page ROI, then automatically map every page to a cell.
+    """Recognize mini-map geometry from all pages after a user selects its ROI.
 
-    The operator only identifies the mini-map's approximate outer rectangle.
-    Cell geometry is detected inside that ROI, the template is matched on all
-    pages, and the moving red marker or dark hatch determines the active cell.
+    The selected rectangle is only a search hint. It is not treated as an
+    exact cell template: page ROIs are aligned independently, cell observations
+    are fused into a common geometric model, and active cells are identified
+    first by page-to-page changes, then by red markers or dark hatching.
     """
     count = len(images)
     if count < 2:
@@ -3330,11 +3627,13 @@ def _auto_detect_mapping_from_selected_minimap_roi(
     if selected_roi.size == 0:
         raise ValueError("Не удалось прочитать выделенную область мини-схемы.")
 
-    # A tight manual selection is best, but trimming large white margins makes
-    # the geometry detector less dependent on how generously the user dragged.
-    candidate_rois = [(selected_roi, 0, 0)]
+    # Remove generous white margins but do not require any cell rectangle to be
+    # detected on the first page. The full selected minimap is the geometric
+    # search template, allowing later pages to contribute missing cell edges.
     gray_roi = cv2.cvtColor(selected_roi, cv2.COLOR_BGR2GRAY)
     ys, xs = np.where(gray_roi < 248)
+    trim_x = trim_y = 0
+    candidate_roi = selected_roi
     if len(xs) and len(ys):
         margin_x = max(4, int(round(0.025 * roi_w)))
         margin_y = max(4, int(round(0.025 * roi_h)))
@@ -3342,99 +3641,32 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         cy0 = max(0, int(ys.min()) - margin_y)
         cx1 = min(roi_w, int(xs.max()) + 1 + margin_x)
         cy1 = min(roi_h, int(ys.max()) + 1 + margin_y)
-        if (cx0, cy0, cx1, cy1) != (0, 0, roi_w, roi_h):
-            candidate_rois.append((selected_roi[cy0:cy1, cx0:cx1], cx0, cy0))
+        if cx1 - cx0 >= 30 and cy1 - cy0 >= 30:
+            candidate_roi = selected_roi[cy0:cy1, cx0:cx1]
+            trim_x, trim_y = cx0, cy0
 
-    def detect_boxes(candidate_roi):
-        # The red-grid detector uses the repeated-cell topology and a strong
-        # active marker, so it is preferred over generic contours when present.
-        red_grid = _find_red_marked_minimap_grid(candidate_roi)
-        if isinstance(red_grid, dict) and len(red_grid.get("cells", [])) == count:
-            return list(red_grid["cells"]), "red_grid"
-
-        generic = _deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))
-        if len(generic) == count:
-            return generic, "generic"
-
-        # The 26-cell staggered grid has a dedicated lattice fitter which can
-        # reconstruct frames interrupted by hatching or route lines.
-        if count == 26:
-            component = _find_dark_hatched_minimap_component(
-                candidate_roi, expected_cell_count=26
-            )
-            grid = _fit_staggered_26_dark_grid(
-                candidate_roi, detected_component=component,
-                require_active_hatch=False,
-            )
-            if isinstance(grid, dict) and len(grid.get("cells", [])) == count:
-                return list(grid["cells"]), "staggered_26"
-
-        return generic, "generic"
-
-    detected = None
-    candidates_seen = []
-    for candidate_roi, offset_x, offset_y in candidate_rois:
-        candidate_boxes, detector_name = detect_boxes(candidate_roi)
-        candidates_seen.append({
-            "detector": detector_name,
-            "count": len(candidate_boxes),
-        })
-        if len(candidate_boxes) == count:
-            detected = (candidate_roi, offset_x, offset_y, candidate_boxes)
-            break
-
-    if detected is None:
-        raise ValueError(
-            "Область мини-схемы выделена, но автоматический поиск ячеек не подтвердил "
-            f"ровно {count} листов (результаты: {candidates_seen}). "
-            "Уточните область и повторите попытку; при повторной неудаче используйте ручную разметку."
-        )
-
-    candidate_roi, trim_x, trim_y, boxes = detected
-    widths = np.asarray([box.w for box in boxes], dtype=np.float64)
-    heights = np.asarray([box.h for box in boxes], dtype=np.float64)
-    cv_w = float(widths.std() / max(widths.mean(), 1.0))
-    cv_h = float(heights.std() / max(heights.mean(), 1.0))
-    if max(cv_w, cv_h) > 0.38:
-        raise ValueError(
-            "В выделенной области найдены прямоугольники, но их размеры слишком различаются "
-            "для надёжного автоматического сопоставления."
-        )
-
-    cell_size = float(median([min(box.w, box.h) for box in boxes]))
-    pad = max(6, int(round(cell_size * 0.40)))
-    bx0 = min(box.x for box in boxes)
-    by0 = min(box.y for box in boxes)
-    bx1 = max(box.x + box.w for box in boxes)
-    by1 = max(box.y + box.h for box in boxes)
-    tx0 = max(0, bx0 - pad)
-    ty0 = max(0, by0 - pad)
-    tx1 = min(candidate_roi.shape[1], bx1 + pad)
-    ty1 = min(candidate_roi.shape[0], by1 + pad)
-    template = candidate_roi[ty0:ty1, tx0:tx1].copy()
+    template = candidate_roi.copy()
     if template.shape[0] < 30 or template.shape[1] < 30:
-        raise ValueError("Не удалось сформировать шаблон мини-схемы из выделенной области.")
+        raise ValueError("Выделенная область слишком мала для построения геометрии мини-схемы.")
+    template_abs_x = roi_x + trim_x
+    template_abs_y = roi_y + trim_y
 
-    cells = [
-        SheetBox(
-            int(box.x - tx0), int(box.y - ty0),
-            int(box.w), int(box.h),
-        )
-        for box in boxes
-    ]
-    template_abs_x = roi_x + trim_x + tx0
-    template_abs_y = roi_y + trim_y + ty0
-
-    # Red/pink active-cell annotations move from page to page. Remove them
-    # before matching so the template is anchored by the stable cell network.
+    # Dynamic red annotations are removed before alignment. Edge matching is
+    # combined with grayscale matching so that cell-line geometry carries more
+    # weight than changing colour or hatch density.
     template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
     template_red = _generic_red_mark_mask(template)
     template_gray[template_red > 0] = 255
     template_gray = cv2.GaussianBlur(template_gray, (3, 3), 0)
+    template_edges = cv2.Canny(template_gray, 35, 115)
+    edge_template_is_useful = int(np.count_nonzero(template_edges)) >= 20
 
     matches: List[Match] = [Match(template_abs_x, template_abs_y, 1.0, 1.0)]
     template_scores = [1.0]
-    scale_candidates = np.arange(0.85, 1.151, 0.025)
+    aligned_rois = [template.copy()]
+    scale_candidates = np.arange(0.80, 1.201, 0.025)
+    template_h, template_w = template_gray.shape[:2]
+
     for page_index, image in enumerate(images[1:], start=1):
         page_number = start_page + page_index
         page_bgr = _ensure_bgr_u8(image)
@@ -3442,20 +3674,27 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         page_red = _generic_red_mark_mask(page_bgr)
         page_gray[page_red > 0] = 255
         page_gray = cv2.GaussianBlur(page_gray, (3, 3), 0)
+        page_edges = cv2.Canny(page_gray, 35, 115)
 
         best = None
         for candidate_scale in scale_candidates:
-            tw = max(10, int(round(template_gray.shape[1] * float(candidate_scale))))
-            th = max(10, int(round(template_gray.shape[0] * float(candidate_scale))))
+            tw = max(10, int(round(template_w * float(candidate_scale))))
+            th = max(10, int(round(template_h * float(candidate_scale))))
             if tw > page_gray.shape[1] or th > page_gray.shape[0]:
                 continue
             interpolation = cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC
-            scaled_template = cv2.resize(
-                template_gray, (tw, th), interpolation=interpolation
+            scaled_gray = cv2.resize(template_gray, (tw, th), interpolation=interpolation)
+            gray_response = cv2.matchTemplate(
+                page_gray, scaled_gray, cv2.TM_CCOEFF_NORMED
             )
-            response = cv2.matchTemplate(
-                page_gray, scaled_template, cv2.TM_CCOEFF_NORMED
-            )
+            if edge_template_is_useful:
+                scaled_edges = cv2.Canny(scaled_gray, 35, 115)
+                edge_response = cv2.matchTemplate(
+                    page_edges, scaled_edges, cv2.TM_CCOEFF_NORMED
+                )
+                response = 0.40 * gray_response + 0.60 * edge_response
+            else:
+                response = gray_response
             _, score, _, location = cv2.minMaxLoc(response)
             candidate = (
                 float(score), float(candidate_scale),
@@ -3464,18 +3703,79 @@ def _auto_detect_mapping_from_selected_minimap_roi(
             if best is None or candidate[0] > best[0]:
                 best = candidate
 
-        if best is None or best[0] < 0.42:
+        if best is None or best[0] < 0.38:
             score = 0.0 if best is None else best[0]
             raise ValueError(
-                f"На странице {page_number} не удалось найти выделенную мини-схему "
-                f"достаточно уверенно (совпадение {score:.2f})."
+                f"На странице {page_number} не удалось совместить геометрию мини-схемы "
+                f"(оценка {score:.2f}). Проверьте, что выделена вся мини-схема."
             )
-        score, candidate_scale, loc_x, loc_y, _match_w, _match_h = best
+        score, candidate_scale, loc_x, loc_y, match_w, match_h = best
         matches.append(Match(loc_x, loc_y, candidate_scale, score))
         template_scores.append(score)
 
-    # First try the explicitly coloured active marker. A red outline/diagonal
-    # should be unique inside the mini-map cells on every selected page.
+        matched_roi = page_bgr[loc_y:loc_y + match_h, loc_x:loc_x + match_w]
+        if matched_roi.size == 0:
+            raise ValueError(f"На странице {page_number} найдено пустое совпадение мини-схемы.")
+        aligned = cv2.resize(
+            matched_roi, (template_w, template_h),
+            interpolation=cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC,
+        )
+        aligned_rois.append(aligned)
+
+    # Every page now contributes cell evidence in one canonical coordinate
+    # system. Specialised detectors are retained as observation sources, but
+    # no single page or detector is required to produce the complete grid.
+    page_box_observations: List[List[SheetBox]] = []
+    detector_counts = []
+    for page_index, aligned_roi in enumerate(aligned_rois):
+        observations: List[SheetBox] = []
+        red_grid = _find_red_marked_minimap_grid(aligned_roi)
+        if isinstance(red_grid, dict):
+            observations.extend(red_grid.get("cells", []))
+
+        observations.extend(find_sheet_boxes(aligned_roi))
+
+        if count == 26:
+            component = _find_dark_hatched_minimap_component(
+                aligned_roi, expected_cell_count=26
+            )
+            staggered = _fit_staggered_26_dark_grid(
+                aligned_roi, detected_component=component,
+                require_active_hatch=False,
+            )
+            if isinstance(staggered, dict):
+                observations.extend(staggered.get("cells", []))
+
+        unique = _deduplicate_minimap_boxes(observations)
+        page_box_observations.append(unique)
+        detector_counts.append(len(unique))
+        _log(
+            log,
+            f"Геометрия мини-схемы, страница {start_page + page_index}: "
+            f"{len(unique)} локальных наблюдений ячеек."
+        )
+
+    cells, geometry_diagnostics = _merge_minimap_cell_geometry(
+        page_box_observations, expected_count=count
+    )
+    if len(cells) < count:
+        raise ValueError(
+            "После объединения геометрии всех страниц удалось восстановить только "
+            f"{len(cells)} ячеек из необходимых {count}. "
+            "Попробуйте выделить мини-схему плотнее, захватив внешние рамки."
+        )
+    if len(cells) > 200:
+        raise ValueError(
+            f"В выделенной области найдено слишком много геометрических объектов ({len(cells)}). "
+            "Выделите только мини-схему без соседних обозначений."
+        )
+
+    aligned_cell_geometry = [
+        SheetBox(int(cell.x), int(cell.y), int(cell.w), int(cell.h), str(index + 1))
+        for index, cell in enumerate(cells)
+    ]
+
+    # First use explicit red marks: they are highly specific when present.
     red_indices = []
     red_scores = []
     red_ratios = []
@@ -3484,7 +3784,7 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         red_mask = _generic_red_mark_mask(image)
         densities = []
         counts = []
-        for cell in cells:
+        for cell in aligned_cell_geometry:
             px = match.x + int(round(cell.x * match.scale))
             py = match.y + int(round(cell.y * match.scale))
             pw = max(4, int(round(cell.w * match.scale)))
@@ -3506,7 +3806,7 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         best_density = float(densities[active_index])
         second_density = float(densities[int(order[1])]) if len(order) > 1 else 0.0
         ratio = best_density / max(second_density, 0.001)
-        area = int(cells[active_index].w * cells[active_index].h * match.scale * match.scale)
+        area = int(aligned_cell_geometry[active_index].w * aligned_cell_geometry[active_index].h * match.scale * match.scale)
         minimum_red = max(8, int(round(area * 0.006)))
         confident = (
             counts[active_index] >= minimum_red
@@ -3523,54 +3823,81 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         active_indices = red_indices
         active_scores = red_scores
         active_ratios = red_ratios
-        method = "manual_roi_red_marker"
         assignment_share = 1.0
+        method = "manual_roi_red_marker"
+        difference_diagnostics = None
     else:
-        score_matrix = np.asarray([
-            hatch_scores(image, match, cells)
-            for image, match in zip(images, matches)
-        ], dtype=np.float64)
-        cross_page_baseline = (
-            count >= 8 and count >= int(round(0.60 * len(cells)))
+        # Page-to-page differences are the primary general-purpose signal.
+        # They work with changing fills/outlines/hatches even when their colour
+        # is unknown, while the robust per-cell median suppresses static text.
+        difference_matrix = _minimap_cross_page_difference_scores(
+            aligned_rois, aligned_cell_geometry
         )
-        global_assignment = _assign_hatched_cells_globally(
-            score_matrix, cross_page_baseline=cross_page_baseline
+        difference_assignment = (
+            _assign_minimap_cells_by_cross_page_difference(difference_matrix)
+            if difference_matrix is not None else None
         )
-
-        local_indices = np.argmax(score_matrix, axis=1).astype(int)
-        local_best = score_matrix[np.arange(count), local_indices]
-        second_scores = np.asarray([
-            np.partition(row, -2)[-2] if row.size >= 2 else 0.0
-            for row in score_matrix
-        ], dtype=np.float64)
-        local_ratios = local_best / np.maximum(second_scores, 0.015)
-
-        if global_assignment is not None and global_assignment.get("confidence"):
-            active_indices = list(global_assignment["assigned_indices"])
-            active_scores = list(global_assignment["assigned_raw_scores"])
-            active_ratios = list(global_assignment["assignment_shares"])
-            assignment_share = float(global_assignment["minimum_assignment_share"])
-        elif (
-            float(local_best.min()) >= 0.12
-            and float(local_ratios.min()) >= 1.25
-            and len(set(local_indices.tolist())) == count
-        ):
-            active_indices = local_indices.tolist()
-            active_scores = local_best.tolist()
-            active_ratios = local_ratios.tolist()
-            assignment_share = 1.0
+        if difference_assignment and difference_assignment.get("confidence"):
+            active_indices = list(difference_assignment["assigned_indices"])
+            active_scores = list(difference_assignment["assigned_scores"])
+            active_ratios = list(difference_assignment["assignment_shares"])
+            assignment_share = float(difference_assignment["minimum_assignment_share"])
+            method = "manual_roi_cross_page_difference"
+            difference_diagnostics = {
+                "minimum_score_margin": float(difference_assignment["minimum_score_margin"]),
+                "score_matrix": np.round(difference_matrix, 4).tolist(),
+            }
         else:
-            raise ValueError(
-                "Мини-схема найдена, но положение активного листа на страницах "
-                "не удалось определить однозначно по красной отметке или штриховке. "
-                "Перейдите к ручной разметке прямоугольников."
+            score_matrix = np.asarray([
+                hatch_scores(image, match, aligned_cell_geometry)
+                for image, match in zip(images, matches)
+            ], dtype=np.float64)
+            cross_page_baseline = (
+                count >= 8 and count >= int(round(0.60 * len(aligned_cell_geometry)))
             )
-        method = "manual_roi_dark_hatch"
+            global_assignment = _assign_hatched_cells_globally(
+                score_matrix, cross_page_baseline=cross_page_baseline
+            )
+
+            local_indices = np.argmax(score_matrix, axis=1).astype(int)
+            local_best = score_matrix[np.arange(count), local_indices]
+            second_scores = np.asarray([
+                np.partition(row, -2)[-2] if row.size >= 2 else 0.0
+                for row in score_matrix
+            ], dtype=np.float64)
+            local_ratios = local_best / np.maximum(second_scores, 0.015)
+
+            if global_assignment is not None and global_assignment.get("confidence"):
+                active_indices = list(global_assignment["assigned_indices"])
+                active_scores = list(global_assignment["assigned_raw_scores"])
+                active_ratios = list(global_assignment["assignment_shares"])
+                assignment_share = float(global_assignment["minimum_assignment_share"])
+            elif (
+                float(local_best.min()) >= 0.12
+                and float(local_ratios.min()) >= 1.25
+                and len(set(local_indices.tolist())) == count
+            ):
+                active_indices = local_indices.tolist()
+                active_scores = local_best.tolist()
+                active_ratios = local_ratios.tolist()
+                assignment_share = 1.0
+            else:
+                raise ValueError(
+                    "Геометрия мини-схемы объединена по всем страницам, но активные ячейки "
+                    "не удалось определить однозначно ни по межстраничным различиям, "
+                    "ни по красным отметкам или штриховке. Перейдите к ручной разметке."
+                )
+            method = "manual_roi_dark_hatch"
+            difference_diagnostics = (
+                {
+                    "score_matrix": np.round(difference_matrix, 4).tolist()
+                } if difference_matrix is not None else None
+            )
 
     scale_out = float(dpi) / float(probe_dpi)
     sheet_cells = []
     for page_index, cell_index in enumerate(active_indices):
-        cell = cells[int(cell_index)]
+        cell = aligned_cell_geometry[int(cell_index)]
         sheet_cells.append((
             int(round(cell.x * scale_out)),
             int(round(cell.y * scale_out)),
@@ -3603,7 +3930,7 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         "page_minimap_rects": page_minimap_rects,
         "sheet_cells": sheet_cells,
         "page_sheet_numbers": list(range(1, count + 1)),
-        "minimap_cell_count": len(cells),
+        "minimap_cell_count": len(aligned_cell_geometry),
         "active_cell_indices": [int(value) for value in active_indices],
         "probe_dpi": int(probe_dpi),
         "template_match_scores": [round(float(value), 4) for value in template_scores],
@@ -3611,6 +3938,12 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         "active_cell_score_ratios": [round(float(value), 4) for value in active_ratios],
         "manual_roi_assisted": True,
         "method": method,
+        "geometry_diagnostics": {
+            **geometry_diagnostics,
+            "page_detector_cell_counts": detector_counts,
+            "difference_assignment": difference_diagnostics,
+            "coordinate_system": "aligned_roi_consensus",
+        },
         "confidence": {
             "minimum_template_match": minimum_template_match,
             "minimum_active_cell_score": minimum_active_score,
@@ -3620,10 +3953,11 @@ def _auto_detect_mapping_from_selected_minimap_roi(
     }
     _log(
         log,
-        "Мини-схема распознана после ручного указания области: "
-        f"{count} страниц сопоставлены с {len(cells)} ячейками; "
-        f"метод активной ячейки: {method}; "
-        f"минимальное совпадение шаблона {minimum_template_match:.3f}."
+        "Геометрия мини-схемы восстановлена по всем выбранным страницам: "
+        f"{len(aligned_cell_geometry)} ячеек, {geometry_diagnostics['row_count']} строк, "
+        f"{geometry_diagnostics['inferred_cell_count']} восстановлено по шагу сетки. "
+        f"Активные ячейки определены методом {method}; "
+        f"минимальное совпадение геометрии {minimum_template_match:.3f}."
     )
     return result
 
