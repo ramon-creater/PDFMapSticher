@@ -254,6 +254,33 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
                 f"geometry={assisted.get('geometry_diagnostics')}",
         )
 
+    def test_1482_faint_irregular_minimap_uses_cross_page_lattice_geometry(self):
+        pdf = ROOT / "examples" / "1482-ПП-51-67.pdf"
+        log = []
+        result = auto_detect_minimap_mapping(
+            str(pdf), 1, 17, dpi=200, log=log.append
+        )
+
+        self.assertEqual(
+            result["method"], "cross_page_geometric_lattice_hatch",
+            msg="\\n".join(log),
+        )
+        self.assertEqual(result["minimap_cell_count"], 17)
+        self.assertEqual(result["page_sheet_numbers"], list(range(1, 18)))
+        self.assertEqual(result["active_cell_indices"], list(range(17)))
+        self.assertEqual(len(result["sheet_cells"]), 17)
+        self.assertEqual(result["grid_row_counts"], [5, 6, 4, 2])
+        self.assertEqual(result["geometry_diagnostics"]["grid_columns"], 6)
+        self.assertEqual(result["geometry_diagnostics"]["grid_rows"], 4)
+        self.assertEqual(
+            result["geometry_diagnostics"]["assigned_slot_indices_row_major"],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21],
+        )
+        self.assertTrue(result["confidence"]["global_one_to_one_assignment"])
+        self.assertGreaterEqual(
+            result["confidence"]["minimum_active_cell_score"], 0.05
+        )
+
     def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
         with self.assertRaises(ValueError):
