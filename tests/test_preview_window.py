@@ -50,7 +50,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.assertEqual(window.dy_var.get(), "-12")
 
         window.accept()
-        self.assertEqual(received, [(100, 200), (187, 193)])
+        self.assertEqual(received, [[(100, 200), (187, 193)]])
 
     def test_reset_selected_and_all_sheets(self):
         received = []
@@ -69,7 +69,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window._reset_all()
         self.assertEqual(window.deltas, [[0, 0], [0, 0]])
         window.accept()
-        self.assertEqual(received, [(100, 200), (180, 205)])
+        self.assertEqual(received, [[(100, 200), (180, 205)]])
 
 
 if __name__ == "__main__":
