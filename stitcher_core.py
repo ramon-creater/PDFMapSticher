@@ -2359,22 +2359,43 @@ def _auto_detect_dark_hatched_grid_mapping(
     filtered_baselines = cell_baselines[valid_indices]
     active_delta = density_matrix[:, valid_indices] - filtered_baselines[None, :]
     global_assignment = None
-    if is_26_grid and len(images) <= len(cells):
+    should_try_global_assignment = bool(
+        is_26_grid
+        or (
+            len(images) >= 8
+            and len(images) >= int(round(0.60 * len(cells)))
+        )
+    )
+    if should_try_global_assignment:
+        # Use the complete page-by-cell activity matrix, not independent
+        # per-page maxima. For larger sets the assignment removes static cell
+        # content by its cross-page baseline before enforcing one-to-one use.
         global_assignment = _assign_hatched_cells_globally(
-            active_delta,
-            # active_delta already has the per-cell median removed; this second
-            # robust normalization is useful when fixed print density differs
-            # strongly between cells.
+            density_matrix[:, valid_indices],
             cross_page_baseline=True,
         )
-        if global_assignment is None or not global_assignment.get("confidence"):
+        if global_assignment is not None and global_assignment.get("confidence"):
+            best_indices = np.asarray(global_assignment["assigned_indices"], dtype=int)
+            best_scores = active_delta[np.arange(len(images)), best_indices]
+            ratios = np.asarray(global_assignment["assignment_shares"], dtype=np.float64)
+            _log(
+                log,
+                f"Тёмная штриховка: для {len(images)} страниц выполнено глобальное "
+                f"взаимно-однозначное назначение ячеек; локальных повторов было "
+                f"{global_assignment['local_duplicate_count']}."
+            )
+        elif is_26_grid:
             _log(log, "Тёмная штриховка 26-листовой схемы: глобальное назначение ячеек недостаточно уверенное; требуется ручная проверка.")
             return None
-        best_indices = np.asarray(global_assignment["assigned_indices"], dtype=int)
-        best_scores = active_delta[np.arange(len(images)), best_indices]
-        ratios = np.asarray(global_assignment["assignment_shares"], dtype=np.float64)
-        _log(log, f"Тёмная штриховка 26-листовой схемы: глобально назначены уникальные ячейки для {len(images)} страниц; локальных повторов было {global_assignment['local_duplicate_count']}.")
-    else:
+        else:
+            _log(
+                log,
+                "Тёмная штриховка: глобальное назначение не прошло порог уверенности; "
+                "проверяется локальное назначение с контролем уникальности."
+            )
+            global_assignment = None
+
+    if global_assignment is None:
         best_indices = np.argmax(active_delta, axis=1).astype(int)
         best_scores = active_delta[np.arange(len(images)), best_indices]
         second_scores = np.asarray([
