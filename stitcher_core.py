@@ -80,6 +80,45 @@ class StitchPreview:
     page_numbers: List[int]
     sheet_numbers: List[int]
     components: List[List[int]]
+    # Display-only scale. positions and approved offsets remain in source pixels.
+    render_scale: float = 1.0
+
+
+def _make_preview_panels(
+    panels: Sequence[np.ndarray],
+    max_dimension: int = 1200,
+    max_total_pixels: int = 12_000_000,
+) -> Tuple[List[np.ndarray], float]:
+    """Build low-memory display copies without changing registration or output data.
+
+    A single scale factor is shared by every panel so the layout remains
+    geometrically consistent. The cap applies both to the longest side of an
+    individual panel and to the combined pixel count of the complete preview.
+    """
+    if not panels:
+        return [], 1.0
+    if max_dimension < 1 or max_total_pixels < 1:
+        raise ValueError("Ограничения разрешения предпросмотра должны быть положительными.")
+
+    source_panels = [_ensure_bgr_u8(panel) for panel in panels]
+    total_pixels = sum(int(panel.shape[0]) * int(panel.shape[1]) for panel in source_panels)
+    longest_side = max(max(int(panel.shape[0]), int(panel.shape[1])) for panel in source_panels)
+    scale = min(
+        1.0,
+        float(max_dimension) / float(longest_side),
+        (float(max_total_pixels) / float(max(1, total_pixels))) ** 0.5,
+    )
+
+    preview_panels: List[np.ndarray] = []
+    for panel in source_panels:
+        if scale < 1.0:
+            width = max(1, int(panel.shape[1] * scale))
+            height = max(1, int(panel.shape[0] * scale))
+            preview = cv2.resize(panel, (width, height), interpolation=cv2.INTER_AREA)
+        else:
+            preview = panel
+        preview_panels.append(np.ascontiguousarray(preview))
+    return preview_panels, float(scale)
 
 
 def _log(callback: Optional[Callable[[str], None]], message: str) -> None:
@@ -8815,17 +8854,24 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
         positions = _apply_position_overrides(positions, position_overrides)
         if preview_only:
             preview_components = _sheet_connected_components(chosen_cells)
+            preview_panels, preview_scale = _make_preview_panels(panels)
             _log(
                 log,
                 "Предварительная раскладка рассчитана: "
                 f"{len(page_numbers)} фрагментов; итоговые файлы пока не создавались."
             )
+            _log(
+                log,
+                f"Для окна подготовлены уменьшенные копии фрагментов: масштаб {preview_scale:.3f}; "
+                f"ограничение {len(preview_panels)} панелей, до 1200 px по стороне и 12 млн пикселей суммарно."
+            )
             return StitchPreview(
-                panels=panels,
+                panels=preview_panels,
                 positions=list(positions),
                 page_numbers=list(page_numbers),
                 sheet_numbers=list(page_sheet_numbers),
                 components=[list(component) for component in preview_components],
+                render_scale=preview_scale,
             )
 
         # Distinguish local pairwise measurements from the final globally

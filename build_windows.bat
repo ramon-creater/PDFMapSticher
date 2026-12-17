@@ -1,13 +1,13 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title PDF Map Stitcher 0.1.16 - Windows build
+title PDF Map Stitcher 1.0 - Windows build
 
 set "LOG=%~dp0build_log.txt"
 set "PY_CMD="
 
 echo ============================================================
-echo PDF Map Stitcher 0.1.16 - сборка Windows EXE
+echo PDF Map Stitcher 1.0 - сборка Windows EXE
 echo Папка проекта: %CD%
 echo Журнал: %LOG%
 echo ============================================================

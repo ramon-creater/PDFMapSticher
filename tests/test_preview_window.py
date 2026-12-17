@@ -38,6 +38,29 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             components=[[0, 1]],
         )
 
+    def test_window_exposes_standard_minimize_and_maximize_controls(self):
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        self.assertEqual(tuple(bool(value) for value in window.resizable()), (True, True))
+        self.assertEqual(window.transient(), "")
+
+    def test_downscaled_preview_keeps_editing_coordinates_in_source_pixels(self):
+        preview = self.make_preview()
+        preview.render_scale = 0.5
+        received = []
+        window = LayoutPreviewWindow(self.root, preview, received.append)
+        window.update_idletasks()
+
+        start_x, start_y = window._display_xy(0)
+        window._nudge(0, 10)
+        window._nudge(1, 10)
+        end_x, end_y = window._display_xy(0)
+        self.assertEqual(end_x - start_x, 5)
+        self.assertEqual(start_y - end_y, 5)
+
+        window.accept()
+        self.assertEqual(received, [[(110, 190), (180, 205)]])
+
     def test_numeric_axis_adjustments_are_returned_as_absolute_positions(self):
         received = []
         window = LayoutPreviewWindow(self.root, self.make_preview(), received.append)

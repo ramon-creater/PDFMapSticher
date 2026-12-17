@@ -33,6 +33,8 @@ jobs:
         run: python -m py_compile app.py stitcher_core.py
       - name: Test user-approved preview positions
         run: python -m unittest discover -s tests -p "test_preview_positions.py" -v
+      - name: Test low-memory preview rendering
+        run: python -m unittest discover -s tests -p "test_preview_rendering.py" -v
       - name: Install virtual display for Tkinter UI tests
         run: |
           sudo apt-get update

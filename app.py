@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import queue
 import subprocess
@@ -17,7 +18,7 @@ import numpy as np
 from stitcher_core import assemble_pdf, load_page_image, auto_detect_minimap_mapping
 
 
-APP_TITLE = "Сборщик схем из PDF — 0.1.33 Alpha"
+APP_TITLE = "Сборщик схем из PDF — 1.0"
 
 
 def scheme_sheet_numbers(start_page: int, end_page: int) -> list[int]:
@@ -366,7 +367,9 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.parent = parent
         self.preview = preview
         self.on_accept = on_accept
-        self.transient(parent)
+        # Keep standard Windows title-bar controls (minimize, maximize/restore).
+        # A transient tool window suppresses those controls on some platforms.
+        self.resizable(True, True)
         self.grab_set()
         self.title("Предварительный просмотр раскладки")
         screen_w = max(980, self.winfo_screenwidth() - 50)
@@ -385,6 +388,16 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._drag_state = None
         self._canvas_items = {}
         self._photos = []
+        self.preview_scale = max(
+            0.000001, min(1.0, float(getattr(preview, "render_scale", 1.0)))
+        )
+        self._panel_images = self._prepare_panel_images(preview.panels)
+        preview_pixels = sum(image.width * image.height for image in self._panel_images)
+        # Bound the total number of pixels converted into Tk PhotoImages at
+        # once. Large multi-sheet previews therefore get a lower zoom ceiling.
+        self._max_zoom = min(
+            8.0, max(1.0, (48_000_000.0 / max(1, preview_pixels)) ** 0.5)
+        )
         self.zoom = 1.0
         self._fullscreen = False
         self._left_shift_pressed = False
@@ -521,51 +534,74 @@ class LayoutPreviewWindow(tk.Toplevel):
         for child in widget.winfo_children():
             self._bind_keyboard_controls(child)
 
+    @staticmethod
+    def _prepare_panel_images(panels):
+        """Cache transparent PIL images so zooming does not repeat colour conversion."""
+        prepared = []
+        for panel in panels:
+            image = np.asarray(panel)
+            if image.ndim != 3 or image.shape[2] != 3:
+                raise ValueError(
+                    f"Неподдерживаемый формат фрагмента предпросмотра: {image.shape}"
+                )
+            rgb = np.ascontiguousarray(image[:, :, ::-1])
+            alpha = np.where(np.min(rgb, axis=2) < 248, 255, 0).astype(np.uint8)
+            rgba = np.dstack((rgb, alpha))
+            prepared.append(Image.fromarray(rgba))
+        return prepared
+
     def _layout_components(self):
         count = len(self.positions)
         components = self.preview.components or [list(range(count))]
         display_positions = [None] * count
+        scaled_positions = [
+            (int(round(x * self.preview_scale)), int(round(y * self.preview_scale)))
+            for x, y in self.positions
+        ]
         cursor_y = 24
         total_width = 0
         for component in components:
             if not component:
                 continue
-            min_x = min(self.positions[i][0] for i in component)
-            min_y = min(self.positions[i][1] for i in component)
-            max_x = max(self.positions[i][0] + self.preview.panels[i].shape[1] for i in component)
-            max_y = max(self.positions[i][1] + self.preview.panels[i].shape[0] for i in component)
+            min_x = min(scaled_positions[i][0] for i in component)
+            min_y = min(scaled_positions[i][1] for i in component)
+            max_x = max(
+                scaled_positions[i][0] + self._panel_images[i].width for i in component
+            )
+            max_y = max(
+                scaled_positions[i][1] + self._panel_images[i].height for i in component
+            )
             for i in component:
-                x, y = self.positions[i]
+                x, y = scaled_positions[i]
                 display_positions[i] = (x - min_x + 24, y - min_y + cursor_y)
             total_width = max(total_width, max_x - min_x + 48)
             cursor_y += max_y - min_y + 72
         for i, value in enumerate(display_positions):
             if value is None:
                 display_positions[i] = (24, cursor_y)
-                cursor_y += self.preview.panels[i].shape[0] + 48
+                cursor_y += self._panel_images[i].height + 48
         return display_positions, max(1, total_width), max(1, cursor_y + 24)
 
     def _display_xy(self, index):
         x, y = self.display_base_positions[index]
         dx, dy = self.deltas[index]
-        # Positive Y is defined as upward in the preview controls.
-        return (int(round((x + dx) * self.zoom)), int(round((y - dy) * self.zoom)))
+        # Position deltas are stored and returned in original source pixels.
+        # Only their on-screen representation is multiplied by preview_scale.
+        return (
+            int(round((x + dx * self.preview_scale) * self.zoom)),
+            int(round((y - dy * self.preview_scale) * self.zoom)),
+        )
 
     def _render_canvas(self):
         self.canvas.delete("all")
         self._photos = []
         self._canvas_items = {}
-        for index, panel in enumerate(self.preview.panels):
-            rgb = np.asarray(panel)[:, :, ::-1]
-            original = Image.fromarray(rgb)
+        for index, original in enumerate(self._panel_images):
             width = max(1, int(round(original.width * self.zoom)))
             height = max(1, int(round(original.height * self.zoom)))
             resampling = Image.Resampling.LANCZOS if self.zoom < 1 else Image.Resampling.NEAREST
             shown = original.resize((width, height), resampling)
-            shown_array = np.asarray(shown)
-            alpha = np.where(np.min(shown_array, axis=2) < 248, 255, 0).astype(np.uint8)
-            rgba = np.dstack((shown_array, alpha))
-            photo = ImageTk.PhotoImage(Image.fromarray(rgba))
+            photo = ImageTk.PhotoImage(shown)
             self._photos.append(photo)
             x, y = self._display_xy(index)
             image_id = self.canvas.create_image(
@@ -576,7 +612,7 @@ class LayoutPreviewWindow(tk.Toplevel):
                 "width": width,
                 "height": height,
             }
-        for index, panel in enumerate(self.preview.panels):
+        for index in range(len(self._panel_images)):
             x, y = self._display_xy(index)
             width = self._canvas_items[index]["width"]
             height = self._canvas_items[index]["height"]
@@ -627,7 +663,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.yview_moveto(0)
 
     def change_zoom(self, factor):
-        self.zoom = min(8.0, max(0.025, self.zoom * factor))
+        self.zoom = min(self._max_zoom, max(0.025, self.zoom * factor))
         self._render_canvas()
 
     def _on_mouse_wheel(self, event):
