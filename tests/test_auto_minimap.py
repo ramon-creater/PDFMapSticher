@@ -4,7 +4,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from stitcher_core import auto_detect_minimap_mapping
+from stitcher_core import (
+    SheetBox,
+    auto_detect_minimap_mapping,
+    _auto_detect_mapping_from_selected_minimap_roi,
+)
 
 
 class AutomaticMinimapDetectionTests(unittest.TestCase):
@@ -33,6 +37,53 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         self._check_document(
             "PPT_testpdf-41-49.pdf", 9, [0, 2, 1, 3, 4, 5, 6, 7, 8]
         )
+
+
+    def test_selected_minimap_roi_still_detects_cells_and_active_page_numbers(self):
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+
+        images = []
+        cells = [
+            SheetBox(10, 10, 55, 35),
+            SheetBox(80, 10, 55, 35),
+            SheetBox(10, 60, 55, 35),
+            SheetBox(80, 60, 55, 35),
+        ]
+        for active_index in (0, 3):
+            page = np.full((260, 360, 3), 255, dtype=np.uint8)
+            # Stable rectangular grid gives the template matcher fixed geometry.
+            for index, cell in enumerate(cells):
+                x, y = 40 + cell.x, 30 + cell.y
+                cv2.rectangle(page, (x, y), (x + cell.w, y + cell.h), (0, 0, 0), 2)
+                cv2.putText(
+                    page, str(index + 1), (x + 20, y + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1,
+                )
+            # A red diagonal moves to the currently active sheet.
+            active = cells[active_index]
+            ax, ay = 40 + active.x, 30 + active.y
+            cv2.line(
+                page, (ax + 8, ay + 8), (ax + active.w - 8, ay + active.h - 8),
+                (0, 0, 230), 3,
+            )
+            images.append(page)
+
+        with patch("stitcher_core.find_sheet_boxes", return_value=cells):
+            result = _auto_detect_mapping_from_selected_minimap_roi(
+                images,
+                start_page=1,
+                dpi=120,
+                probe_dpi=120,
+                manual_minimap_rect=(35, 25, 180, 115),
+            )
+
+        self.assertTrue(result["manual_roi_assisted"])
+        self.assertEqual(result["method"], "manual_roi_red_marker")
+        self.assertEqual(result["active_cell_indices"], [0, 3])
+        self.assertEqual(result["page_sheet_numbers"], [1, 2])
+        self.assertEqual([item[4] for item in result["sheet_cells"]], [1, 2])
 
     def test_partial_range_is_rejected_when_minimap_has_more_cells(self):
         pdf = ROOT / "examples" / "PPT_testpdf-25-33.pdf"
