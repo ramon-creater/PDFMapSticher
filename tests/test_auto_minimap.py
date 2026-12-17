@@ -210,6 +210,8 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
 
 
     def test_selected_roi_assistance_reuses_real_document_geometry(self):
+        import numpy as np
+
         pdf = ROOT / "examples" / "1767-ПП-19-22.pdf"
         baseline = auto_detect_minimap_mapping(str(pdf), 1, 4, dpi=200)
         assisted = auto_detect_minimap_mapping(
