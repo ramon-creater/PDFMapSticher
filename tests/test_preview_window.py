@@ -127,13 +127,21 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.assertGreater(region[3], window.canvas.winfo_height() * 2)
 
     def test_close_cancels_pending_focus_and_render_callbacks(self):
+        from unittest.mock import patch
+
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
-        with unittest.mock.patch.object(window, "after_cancel") as cancel:
+        pending_ids = {
+            callback_id for callback_id in (
+                window._render_after_id, window._focus_after_id
+            ) if callback_id is not None
+        }
+        with patch.object(window, "after_cancel") as cancel:
             window.close()
+
         cancelled = {call.args[0] for call in cancel.call_args_list}
-        self.assertIn(window._render_after_id, (None,))
-        self.assertIn(window._focus_after_id, (None,))
-        self.assertGreaterEqual(len(cancelled), 0)
+        self.assertTrue(pending_ids.issubset(cancelled))
+        self.assertIsNone(window._render_after_id)
+        self.assertIsNone(window._focus_after_id)
 
     def test_render_requests_are_debounced(self):
         from unittest.mock import patch
