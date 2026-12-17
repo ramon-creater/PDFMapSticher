@@ -72,6 +72,16 @@ class StitchResult:
     output_groups: List[dict] = field(default_factory=list)
 
 
+@dataclass
+class StitchPreview:
+    """In-memory page fragments and automatic positions for the review window."""
+    panels: List[np.ndarray]
+    positions: List[Tuple[int, int]]
+    page_numbers: List[int]
+    sheet_numbers: List[int]
+    components: List[List[int]]
+
+
 def _log(callback: Optional[Callable[[str], None]], message: str) -> None:
     if callback:
         callback(message)
@@ -8485,6 +8495,37 @@ def _merge_foreground(canvas: np.ndarray, x: int, y: int, panel: np.ndarray) -> 
         dst[use_new] = panel[use_new]
 
 
+def _apply_position_overrides(
+    estimated_positions: Sequence[Tuple[int, int]],
+    position_overrides: Optional[Sequence[Tuple[int, int]]],
+) -> List[Tuple[int, int]]:
+    """Use explicitly approved absolute page positions without re-optimising them."""
+    if position_overrides is None:
+        return [(int(x), int(y)) for x, y in estimated_positions]
+    if len(position_overrides) != len(estimated_positions):
+        raise ValueError(
+            "Количество пользовательских положений не совпадает с количеством листов."
+        )
+    result: List[Tuple[int, int]] = []
+    for index, value in enumerate(position_overrides):
+        if isinstance(value, (str, bytes)) or len(value) != 2:
+            raise ValueError(
+                f"Для листа с индексом {index} координаты должны содержать X и Y."
+            )
+        try:
+            x_value = float(value[0])
+            y_value = float(value[1])
+            if not math.isfinite(x_value) or not math.isfinite(y_value):
+                raise ValueError
+            x, y = int(round(x_value)), int(round(y_value))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                f"Некорректные координаты X/Y для листа с индексом {index}."
+            )
+        result.append((x, y))
+    return result
+
+
 def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                  mini_rect: Tuple[int, int, int, int], output_dir: str,
                  dpi: int = 200, remove_minimap: bool = False,
@@ -8495,7 +8536,9 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                  crop_reference_page: Optional[int] = None,
                  remove_seam_lines: bool = False,
                  minimap_method: Optional[str] = None,
-                 page_minimap_rects: Optional[Sequence[Tuple[int, int, int, int]]] = None) -> StitchResult:
+                 page_minimap_rects: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+                 preview_only: bool = False,
+                 position_overrides: Optional[Sequence[Tuple[int, int]]] = None) -> StitchResult | StitchPreview:
     """Assemble PDF pages using approximate manual calibration and pixel registration.
 
     Each rectangle is entered as (x, y, w, h, sheet_number), relative to the
@@ -8771,6 +8814,22 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "dark_hatched_nine_cell_grid_template",
             },
         )
+        positions = _apply_position_overrides(positions, position_overrides)
+        if preview_only:
+            preview_components = _sheet_connected_components(chosen_cells)
+            _log(
+                log,
+                "Предварительная раскладка рассчитана: "
+                f"{len(page_numbers)} фрагментов; итоговые файлы пока не создавались."
+            )
+            return StitchPreview(
+                panels=panels,
+                positions=list(positions),
+                page_numbers=list(page_numbers),
+                sheet_numbers=list(page_sheet_numbers),
+                components=[list(component) for component in preview_components],
+            )
+
         # Distinguish local pairwise measurements from the final globally
         # reconciled placement. Bridge pairs (2-3, 2-9, 8-9 in the supplied
         # example) can have one weak axis; the robust graph solve then recovers
@@ -9153,7 +9212,12 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                 "visual_match_role": (
                     "refines both axes where shared image pixels are available; low-confidence matches are rejected when seam calibration is active, and detected per-page mini-maps are masked from registration"
                 ),
-                "manual_adjustment_role": "not part of this release; low-confidence fallback remains explicitly reported",
+                "manual_adjustment_role": (
+                    "approved absolute positions from the preview window are applied after registration "
+                    "without further optimisation"
+                    if position_overrides is not None else
+                    "no user-approved position overrides; automatic registration positions are used"
+                ),
                 "manual_crop_role": "optional approximate reference-page region; final offsets refined from overlapping pixels",
                 "automatic_crop_role": "detect local inner map viewports, estimate a dominant normalized viewport across all selected pages, apply the robust median consensus to outlier/ambiguous pages, add a 3% halo and trim only the frame line",
                 "seam_annotation_removal_role": "optional cleanup of seam guides and multi-scale text groups near mini-map-confirmed neighbour edges, plus rectangular fragment frames confirmed by adjacent perimeter sides; registration is completed before cleanup",
@@ -9176,6 +9240,17 @@ def assemble_pdf(pdf_path: str, start_page: int, end_page: int,
                     for i, d in enumerate(local_detection_diagnostics)
                 ] if crop_rect is None else None,
             },
+            "manual_position_overrides_applied": position_overrides is not None,
+            "manual_position_overrides_px": (
+                [
+                    {
+                        "sheet_number": int(page_sheet_numbers[i]),
+                        "position_xy": [int(positions[i][0]), int(positions[i][1])],
+                    }
+                    for i in range(len(positions))
+                ]
+                if position_overrides is not None else None
+            ),
             "pages": [
                 {
                     **asdict(a),
