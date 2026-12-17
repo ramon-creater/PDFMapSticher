@@ -187,7 +187,8 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
             )
             images.append(page)
 
-        with patch("stitcher_core.find_sheet_boxes", return_value=cells):
+        with patch("stitcher_core._find_red_marked_minimap_grid", return_value=None), \
+             patch("stitcher_core.find_sheet_boxes", return_value=cells):
             result = _auto_detect_mapping_from_selected_minimap_roi(
                 images,
                 start_page=1,
@@ -198,7 +199,12 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
 
         self.assertTrue(result["manual_roi_assisted"])
         self.assertEqual(result["method"], "manual_roi_red_marker")
-        self.assertEqual(result["active_cell_indices"], [0, 3])
+        self.assertEqual(
+            result["active_cell_indices"], [0, 3],
+            msg=f"geometry={result.get('geometry_diagnostics')}; "
+                f"active_scores={result.get('active_cell_scores')}; "
+                f"active_ratios={result.get('active_cell_score_ratios')}",
+        )
         self.assertEqual(result["page_sheet_numbers"], [1, 2])
         self.assertEqual([item[4] for item in result["sheet_cells"]], [1, 2])
 
