@@ -980,9 +980,15 @@ class LayoutPreviewWindow(tk.Toplevel):
         return "break"
 
     def _on_mouse_wheel_step(self, event, direction):
+        anchor = None
+        if event is not None:
+            anchor = (
+                getattr(event, "x", max(1, self.canvas.winfo_width()) / 2.0),
+                getattr(event, "y", max(1, self.canvas.winfo_height()) / 2.0),
+            )
         self.change_zoom(
             1.15 if direction > 0 else (1.0 / 1.15),
-            anchor=(event.x, event.y),
+            anchor=anchor,
         )
         return "break"
 
