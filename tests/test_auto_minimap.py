@@ -22,7 +22,12 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         self.assertEqual(result["page_sheet_numbers"], list(range(1, page_count + 1)))
         ids = [item[4] for item in result["sheet_cells"]]
         self.assertEqual(ids, list(range(1, page_count + 1)))
-        self.assertEqual(result["active_cell_indices"], expected_indices)
+        self.assertEqual(
+            result["active_cell_indices"], expected_indices,
+            msg=f"method={result.get('method')}; cells={result.get('minimap_cell_count')}; "
+                f"confidence={result.get('confidence')}; "
+                f"geometry={result.get('geometry_diagnostics')}",
+        )
         self.assertGreaterEqual(result["confidence"]["minimum_template_match"], 0.45)
         self.assertGreaterEqual(result["confidence"]["minimum_active_cell_score"], 0.12)
 
@@ -211,6 +216,13 @@ class AutomaticMinimapDetectionTests(unittest.TestCase):
         self.assertEqual(
             assisted["active_cell_indices"],
             baseline["active_cell_indices"],
+            msg=f"baseline_method={baseline.get('method')}; "
+                f"assisted_method={assisted.get('method')}; "
+                f"baseline_cells={baseline.get('minimap_cell_count')}; "
+                f"assisted_cells={assisted.get('minimap_cell_count')}; "
+                f"geometry={assisted.get('geometry_diagnostics')}; "
+                f"active_scores={assisted.get('active_cell_scores')}; "
+                f"active_ratios={assisted.get('active_cell_score_ratios')}",
         )
         self.assertEqual(len(assisted["sheet_cells"]), 4)
 
