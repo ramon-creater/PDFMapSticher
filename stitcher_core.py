@@ -3345,20 +3345,48 @@ def _auto_detect_mapping_from_selected_minimap_roi(
         if (cx0, cy0, cx1, cy1) != (0, 0, roi_w, roi_h):
             candidate_rois.append((selected_roi[cy0:cy1, cx0:cx1], cx0, cy0))
 
+    def detect_boxes(candidate_roi):
+        # The red-grid detector uses the repeated-cell topology and a strong
+        # active marker, so it is preferred over generic contours when present.
+        red_grid = _find_red_marked_minimap_grid(candidate_roi)
+        if isinstance(red_grid, dict) and len(red_grid.get("cells", [])) == count:
+            return list(red_grid["cells"]), "red_grid"
+
+        generic = _deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))
+        if len(generic) == count:
+            return generic, "generic"
+
+        # The 26-cell staggered grid has a dedicated lattice fitter which can
+        # reconstruct frames interrupted by hatching or route lines.
+        if count == 26:
+            component = _find_dark_hatched_minimap_component(
+                candidate_roi, expected_cell_count=26
+            )
+            grid = _fit_staggered_26_dark_grid(
+                candidate_roi, detected_component=component,
+                require_active_hatch=False,
+            )
+            if isinstance(grid, dict) and len(grid.get("cells", [])) == count:
+                return list(grid["cells"]), "staggered_26"
+
+        return generic, "generic"
+
     detected = None
+    candidates_seen = []
     for candidate_roi, offset_x, offset_y in candidate_rois:
-        candidate_boxes = _deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))
+        candidate_boxes, detector_name = detect_boxes(candidate_roi)
+        candidates_seen.append({
+            "detector": detector_name,
+            "count": len(candidate_boxes),
+        })
         if len(candidate_boxes) == count:
             detected = (candidate_roi, offset_x, offset_y, candidate_boxes)
             break
 
     if detected is None:
-        candidates_seen = []
-        for candidate_roi, _offset_x, _offset_y in candidate_rois:
-            candidates_seen.append(len(_deduplicate_minimap_boxes(find_sheet_boxes(candidate_roi))))
         raise ValueError(
             "Область мини-схемы выделена, но автоматический поиск ячеек не подтвердил "
-            f"ровно {count} листов (найдено: {candidates_seen}). "
+            f"ровно {count} листов (результаты: {candidates_seen}). "
             "Уточните область и повторите попытку; при повторной неудаче используйте ручную разметку."
         )
 
