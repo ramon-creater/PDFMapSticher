@@ -394,8 +394,26 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.preview_scale = max(
             0.000001, min(1.0, float(getattr(preview, "render_scale", 1.0)))
         )
-        self._panel_images = self._prepare_panel_images(preview.panels)
-        preview_pixels = sum(image.width * image.height for image in self._panel_images)
+        # Keep the low-resolution BGR arrays only. RGB/alpha conversion and
+        # PIL/Tk image creation are deferred until a panel crop is visible.
+        self._panel_arrays = []
+        self._panel_sizes = []
+        for panel in preview.panels:
+            array = np.asarray(panel)
+            if array.ndim != 3 or array.shape[2] != 3:
+                raise ValueError(
+                    f"Неподдерживаемый формат фрагмента предпросмотра: {array.shape}"
+                )
+            self._panel_arrays.append(array)
+            self._panel_sizes.append((int(array.shape[1]), int(array.shape[0])))
+        self.preview_components = (
+            [list(component) for component in preview.components]
+            if preview.components else []
+        )
+        self.preview_sheet_numbers = list(preview.sheet_numbers)
+        self.preview_page_numbers = list(preview.page_numbers)
+        self.preview = None  # Release the wrapper (and its full list of page arrays).
+        preview_pixels = sum(width * height for width, height in self._panel_sizes)
         # Bound the total number of pixels converted into Tk PhotoImages at
         # once. Large multi-sheet previews therefore get a lower zoom ceiling.
         self._max_zoom = min(
@@ -548,24 +566,17 @@ class LayoutPreviewWindow(tk.Toplevel):
             self._bind_keyboard_controls(child)
 
     @staticmethod
-    def _prepare_panel_images(panels):
-        """Cache transparent PIL images so zooming does not repeat colour conversion."""
-        prepared = []
-        for panel in panels:
-            image = np.asarray(panel)
-            if image.ndim != 3 or image.shape[2] != 3:
-                raise ValueError(
-                    f"Неподдерживаемый формат фрагмента предпросмотра: {image.shape}"
-                )
-            rgb = np.ascontiguousarray(image[:, :, ::-1])
-            alpha = np.where(np.min(rgb, axis=2) < 248, 255, 0).astype(np.uint8)
-            rgba = np.dstack((rgb, alpha))
-            prepared.append(Image.fromarray(rgba))
-        return prepared
+    def _prepare_visible_crop(panel, bounds):
+        """Convert only a visible BGR crop into a transparent PIL image."""
+        left, top, right, bottom = bounds
+        source_crop = np.asarray(panel)[top:bottom, left:right]
+        rgb = np.ascontiguousarray(source_crop[:, :, ::-1])
+        alpha = np.where(np.min(rgb, axis=2) < 248, 255, 0).astype(np.uint8)
+        return Image.fromarray(np.dstack((rgb, alpha)))
 
     def _layout_components(self):
         count = len(self.positions)
-        components = self.preview.components or [list(range(count))]
+        components = self.preview_components or [list(range(count))]
         display_positions = [None] * count
         scaled_positions = [
             (int(round(x * self.preview_scale)), int(round(y * self.preview_scale)))
@@ -579,10 +590,10 @@ class LayoutPreviewWindow(tk.Toplevel):
             min_x = min(scaled_positions[i][0] for i in component)
             min_y = min(scaled_positions[i][1] for i in component)
             max_x = max(
-                scaled_positions[i][0] + self._panel_images[i].width for i in component
+                scaled_positions[i][0] + self._panel_sizes[i][0] for i in component
             )
             max_y = max(
-                scaled_positions[i][1] + self._panel_images[i].height for i in component
+                scaled_positions[i][1] + self._panel_sizes[i][1] for i in component
             )
             for i in component:
                 x, y = scaled_positions[i]
@@ -592,7 +603,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         for i, value in enumerate(display_positions):
             if value is None:
                 display_positions[i] = (24, cursor_y)
-                cursor_y += self._panel_images[i].height + 48
+                cursor_y += self._panel_sizes[i][1] + 48
         return display_positions, max(1, total_width), max(1, cursor_y + 24)
 
     def _display_xy(self, index):
@@ -607,9 +618,9 @@ class LayoutPreviewWindow(tk.Toplevel):
 
     def _panel_canvas_bounds(self, index):
         x, y = self._display_xy(index)
-        image = self._panel_images[index]
-        width = max(1, int(round(image.width * self.zoom)))
-        height = max(1, int(round(image.height * self.zoom)))
+        panel_width, panel_height = self._panel_sizes[index]
+        width = max(1, int(round(panel_width * self.zoom)))
+        height = max(1, int(round(panel_height * self.zoom)))
         return x, y, x + width, y + height
 
     def _schedule_render(self, delay_ms=None, throttle=False):
@@ -677,7 +688,7 @@ class LayoutPreviewWindow(tk.Toplevel):
             Image.Resampling.LANCZOS if self.zoom < 1
             else Image.Resampling.NEAREST
         )
-        for index, original in enumerate(self._panel_images):
+        for index, panel in enumerate(self._panel_arrays):
             x, y, right, bottom = self._panel_canvas_bounds(index)
             if (right <= render_left or x >= render_right
                     or bottom <= render_top or y >= render_bottom):
@@ -687,18 +698,21 @@ class LayoutPreviewWindow(tk.Toplevel):
             # coordinates and resize only this crop, not the complete sheet.
             crop_left = max(0, int(math.floor((render_left - x) / self.zoom)))
             crop_top = max(0, int(math.floor((render_top - y) / self.zoom)))
+            panel_width, panel_height = self._panel_sizes[index]
             crop_right = min(
-                original.width,
+                panel_width,
                 int(math.ceil((render_right - x) / self.zoom)),
             )
             crop_bottom = min(
-                original.height,
+                panel_height,
                 int(math.ceil((render_bottom - y) / self.zoom)),
             )
             if crop_right <= crop_left or crop_bottom <= crop_top:
                 continue
 
-            crop = original.crop((crop_left, crop_top, crop_right, crop_bottom))
+            crop = self._prepare_visible_crop(
+                panel, (crop_left, crop_top, crop_right, crop_bottom)
+            )
             display_width = max(1, int(round(crop.width * self.zoom)))
             display_height = max(1, int(round(crop.height * self.zoom)))
             if crop.size != (display_width, display_height):
@@ -726,7 +740,7 @@ class LayoutPreviewWindow(tk.Toplevel):
                     and render_top <= y + 6 <= render_bottom):
                 label_id = self.canvas.create_text(
                     x + 7, y + 6, anchor="nw",
-                    text=f"Лист {self.preview.sheet_numbers[index]}  /  PDF {self.preview.page_numbers[index]}",
+                    text=f"Лист {self.preview_sheet_numbers[index]}  /  PDF {self.preview_page_numbers[index]}",
                     fill=frame_color, font=("Segoe UI", 10, "bold"),
                     tags=("rendered", "overlay", f"sheet_{index}"),
                 )
@@ -745,7 +759,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         # image is currently not instantiated on the canvas.
         bounds = [
             self._panel_canvas_bounds(index)
-            for index in range(len(self._panel_images))
+            for index in range(len(self._panel_arrays))
         ]
         min_x = min([0] + [item[0] for item in bounds]) - 24
         min_y = min([0] + [item[1] for item in bounds]) - 24

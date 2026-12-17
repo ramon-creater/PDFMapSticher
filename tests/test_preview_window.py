@@ -104,14 +104,14 @@ class LayoutPreviewWindowTests(unittest.TestCase):
 
         first_visible = set(window._canvas_items)
         self.assertGreater(len(first_visible), 0)
-        self.assertLess(len(first_visible), len(window._panel_images))
-        self.assertLess(len(window._photos), len(window._panel_images))
+        self.assertLess(len(first_visible), len(window._panel_arrays))
+        self.assertLess(len(window._photos), len(window._panel_arrays))
 
         window.canvas.yview_moveto(1.0)
         window._render_visible_canvas()
         last_visible = set(window._canvas_items)
         self.assertGreater(max(last_visible), max(first_visible))
-        self.assertLess(len(last_visible), len(window._panel_images))
+        self.assertLess(len(last_visible), len(window._panel_arrays))
 
     def test_scrollregion_includes_panels_that_are_not_rendered(self):
         window = LayoutPreviewWindow(
@@ -121,7 +121,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window.zoom = 1.0
         window._update_scrollregion()
         self.assertEqual(
-            len(window._canvas_items) < len(window._panel_images), True
+            len(window._canvas_items) < len(window._panel_arrays), True
         )
         region = tuple(float(value) for value in window.canvas.cget("scrollregion").split())
         self.assertGreater(region[3], window.canvas.winfo_height() * 2)
@@ -130,6 +130,9 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         from unittest.mock import patch
 
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        if window._render_after_id is not None:
+            window.after_cancel(window._render_after_id)
+            window._render_after_id = None
         with patch.object(window, "after", side_effect=["after#1", "after#2"]) as schedule, \
              patch.object(window, "after_cancel") as cancel:
             window._schedule_render(80)
