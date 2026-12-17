@@ -260,6 +260,48 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window._on_mouse_wheel_step(None, -1)
         self.assertAlmostEqual(window.zoom, initial_zoom)
 
+
+    def test_mouse_wheel_zoom_keeps_the_point_under_the_cursor_fixed(self):
+        from types import SimpleNamespace
+
+        panels = [
+            np.full((40, 60, 3), 255, dtype=np.uint8)
+            for _ in range(35)
+        ]
+        positions = [
+            ((index % 5) * 300, (index // 5) * 110)
+            for index in range(len(panels))
+        ]
+        preview = SimpleNamespace(
+            panels=panels,
+            positions=positions,
+            page_numbers=list(range(1, len(panels) + 1)),
+            sheet_numbers=list(range(1, len(panels) + 1)),
+            components=[list(range(len(panels)))],
+        )
+        window = LayoutPreviewWindow(self.root, preview, lambda _positions: None)
+        window.canvas.configure(width=800, height=600)
+        window.update_idletasks()
+        window.zoom = 1.0
+        window._update_scrollregion()
+        window.canvas.xview_moveto(0.25)
+        window.canvas.yview_moveto(0.30)
+        window.update_idletasks()
+
+        cursor_x, cursor_y = 315, 245
+        before = (
+            window.canvas.canvasx(cursor_x) / window.zoom,
+            window.canvas.canvasy(cursor_y) / window.zoom,
+        )
+        window._on_mouse_wheel(SimpleNamespace(x=cursor_x, y=cursor_y, delta=120))
+        after = (
+            window.canvas.canvasx(cursor_x) / window.zoom,
+            window.canvas.canvasy(cursor_y) / window.zoom,
+        )
+
+        self.assertAlmostEqual(after[0], before[0], delta=1.0)
+        self.assertAlmostEqual(after[1], before[1], delta=1.0)
+
     def test_fullscreen_can_be_toggled_and_escape_restores_windowed_mode(self):
         from unittest.mock import patch
 
