@@ -386,6 +386,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._canvas_items = {}
         self._photos = []
         self.zoom = 1.0
+        self._fullscreen = False
 
         self.display_base_positions, self.layout_width, self.layout_height = self._layout_components()
 
@@ -394,6 +395,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         ttk.Button(toolbar, text="−", width=4, command=lambda: self.change_zoom(0.75)).pack(side="left")
         ttk.Button(toolbar, text="+", width=4, command=lambda: self.change_zoom(1.35)).pack(side="left", padx=(4, 8))
         ttk.Button(toolbar, text="По размеру окна", command=self.fit_image).pack(side="left")
+        self.fullscreen_button = ttk.Button(
+            toolbar, text="На весь экран", command=self._toggle_fullscreen
+        )
+        self.fullscreen_button.pack(side="left", padx=(8, 0))
         self.zoom_label = ttk.Label(toolbar, text="")
         self.zoom_label.pack(side="left", padx=10)
         ttk.Label(
@@ -422,9 +427,9 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_motion)
         self.canvas.bind("<ButtonRelease-1>", self._drag_end)
-        self.canvas.bind("<Control-MouseWheel>", self._on_ctrl_wheel)
-        self.canvas.bind("<Control-Button-4>", lambda _event: self.change_zoom(1.25))
-        self.canvas.bind("<Control-Button-5>", lambda _event: self.change_zoom(0.8))
+        self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
+        self.canvas.bind("<Button-4>", lambda event: self._on_mouse_wheel_step(event, 1))
+        self.canvas.bind("<Button-5>", lambda event: self._on_mouse_wheel_step(event, -1))
 
         controls = ttk.LabelFrame(body, text="Положение листа", padding=10)
         controls.pack(side="right", fill="y", padx=(10, 0))
@@ -453,7 +458,7 @@ class LayoutPreviewWindow(tk.Toplevel):
             textvariable=self.dx_var, width=12, command=self._apply_controls,
         )
         x_spin.pack(anchor="w", pady=(2, 8))
-        ttk.Label(controls, text="ΔY — вниз / вверх").pack(anchor="w")
+        ttk.Label(controls, text="ΔY — вверх (+) / вниз (−)").pack(anchor="w")
         y_spin = ttk.Spinbox(
             controls, from_=-100000, to=100000, increment=1,
             textvariable=self.dy_var, width=12, command=self._apply_controls,
@@ -501,6 +506,13 @@ class LayoutPreviewWindow(tk.Toplevel):
 
         self._render_canvas()
         self.after(120, self.fit_image)
+        self.bind("<F11>", self._toggle_fullscreen)
+        self.bind("<Escape>", self._on_escape)
+        for key in ("Left", "Right", "Up", "Down"):
+            self.bind(f"<{key}>", self._on_arrow_key)
+        self.bind("<KeyPress-Shift_L>", self._on_left_shift_press)
+        self.bind("<KeyRelease-Shift_L>", self._on_left_shift_release)
+        self.after_idle(self.canvas.focus_set)
 
     def _layout_components(self):
         count = len(self.positions)
@@ -529,7 +541,8 @@ class LayoutPreviewWindow(tk.Toplevel):
     def _display_xy(self, index):
         x, y = self.display_base_positions[index]
         dx, dy = self.deltas[index]
-        return (int(round((x + dx) * self.zoom)), int(round((y + dy) * self.zoom)))
+        # Positive Y is defined as upward in the preview controls.
+        return (int(round((x + dx) * self.zoom)), int(round((y - dy) * self.zoom)))
 
     def _render_canvas(self):
         self.canvas.delete("all")
@@ -610,8 +623,67 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.zoom = min(8.0, max(0.025, self.zoom * factor))
         self._render_canvas()
 
-    def _on_ctrl_wheel(self, event):
-        self.change_zoom(1.2 if event.delta > 0 else 0.83)
+    def _on_mouse_wheel(self, event):
+        """Zoom in/out with the mouse wheel over the layout canvas."""
+        delta = int(getattr(event, "delta", 0) or 0)
+        if delta:
+            self.change_zoom(1.15 if delta > 0 else (1.0 / 1.15))
+        return "break"
+
+    def _on_mouse_wheel_step(self, _event, direction):
+        self.change_zoom(1.15 if direction > 0 else (1.0 / 1.15))
+        return "break"
+
+    def _toggle_fullscreen(self, _event=None):
+        self._fullscreen = not self._fullscreen
+        try:
+            self.attributes("-fullscreen", self._fullscreen)
+        except tk.TclError:
+            # Fallback for window managers without Tk fullscreen support.
+            try:
+                self.state("zoomed" if self._fullscreen else "normal")
+            except tk.TclError:
+                self._fullscreen = False
+        self.fullscreen_button.configure(
+            text="Оконный режим" if self._fullscreen else "На весь экран"
+        )
+        return "break"
+
+    def _on_escape(self, _event=None):
+        if self._fullscreen:
+            self._fullscreen = False
+            try:
+                self.attributes("-fullscreen", False)
+            except tk.TclError:
+                try:
+                    self.state("normal")
+                except tk.TclError:
+                    pass
+            self.fullscreen_button.configure(text="На весь экран")
+            return "break"
+        self.close()
+        return "break"
+
+    def _on_left_shift_press(self, _event=None):
+        self._left_shift_pressed = True
+
+    def _on_left_shift_release(self, _event=None):
+        self._left_shift_pressed = False
+
+    def _on_arrow_key(self, event):
+        """Move the selected sheet 10 px, or 1 px while Shift is held."""
+        step = 1 if (int(getattr(event, "state", 0)) & 0x0001) else 10
+        directions = {
+            "Left": (0, -step),
+            "Right": (0, step),
+            "Up": (1, step),
+            "Down": (1, -step),
+        }
+        movement = directions.get(getattr(event, "keysym", ""))
+        if movement is None:
+            return None
+        self._nudge(*movement)
+        return "break"
 
     def _move_items(self, index):
         if index not in self._canvas_items:
@@ -716,7 +788,8 @@ class LayoutPreviewWindow(tk.Toplevel):
         current_x = self.canvas.canvasx(event.x)
         current_y = self.canvas.canvasy(event.y)
         dx = start_dx + int(round((current_x - start_x) / max(self.zoom, 1e-6)))
-        dy = start_dy + int(round((current_y - start_y) / max(self.zoom, 1e-6)))
+        # Dragging upward increases ΔY; dragging downward decreases it.
+        dy = start_dy - int(round((current_y - start_y) / max(self.zoom, 1e-6)))
         self.deltas[index] = [dx, dy]
         self._syncing_controls = True
         try:
@@ -731,7 +804,7 @@ class LayoutPreviewWindow(tk.Toplevel):
 
     def accept(self):
         final_positions = [
-            (base[0] + delta[0], base[1] + delta[1])
+            (base[0] + delta[0], base[1] - delta[1])
             for base, delta in zip(self.positions, self.deltas)
         ]
         try:
