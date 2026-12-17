@@ -1387,14 +1387,20 @@ class PDFMapStitcherApp(tk.Tk):
             auto_frame, text="Распознать мини-схему", command=self._start_auto_detection, state="disabled"
         )
         self.auto_button.pack(side="right", padx=(10, 0))
+        # Secondary actions live on their own full-width row. Keeping the
+        # long assistance label out of the status row prevents clipping on
+        # narrow windows and high-DPI Windows displays.
+        self.auto_actions_row = ttk.Frame(auto_frame)
+        self.auto_actions_row.pack(side="top", fill="x", pady=(6, 0))
         self.assist_button = ttk.Button(
-            auto_frame,
+            self.auto_actions_row,
             text="Выделить мини-схему",
             command=self._select_minimap_for_assisted_auto,
             state="disabled",
         )
         self.manual_toggle_button = ttk.Button(
-            auto_frame, text="Скрыть", command=self.toggle_manual_section, state="normal"
+            self.auto_actions_row, text="Отменить",
+            command=self.toggle_manual_section, state="normal"
         )
         # The intermediate ROI-assistance button is shown only when the
         # location-independent automatic search cannot identify the mini-map.
@@ -1739,7 +1745,7 @@ class PDFMapStitcherApp(tk.Tk):
                         self.manual_section_visible = False
                         self.manual_toggle_button.pack_forget()
                         self.assist_button.configure(state="normal")
-                        self.assist_button.pack(side="right", padx=(8, 0))
+                        self.assist_button.pack(side="left", padx=(0, 8))
                         self.auto_status_label.configure(
                             text=(
                                 "Автоматический поиск не нашёл мини-схему. "
@@ -1762,8 +1768,8 @@ class PDFMapStitcherApp(tk.Tk):
                         self.assist_button.pack_forget()
                         self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
                         self.manual_section_visible = True
-                        self.manual_toggle_button.configure(state="normal", text="Скрыть")
-                        self.manual_toggle_button.pack(side="right", padx=(8, 0))
+                        self.manual_toggle_button.configure(state="normal", text="Отменить")
+                        self.manual_toggle_button.pack(side="right", padx=(0, 0))
                         self.auto_status_label.configure(
                             text=(
                                 "Не удалось автоматически определить ячейки или активные листы даже в выделенной области. "
@@ -1785,7 +1791,7 @@ class PDFMapStitcherApp(tk.Tk):
         else:
             self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
             self.manual_section_visible = True
-            self.manual_toggle_button.configure(text="Скрыть")
+            self.manual_toggle_button.configure(text="Отменить")
 
     def choose_output_dir(self):
         initial = self.output_dir.get() or (str(Path(self.pdf_path.get()).parent) if self.pdf_path.get() else str(Path.home()))
