@@ -2183,6 +2183,436 @@ def _auto_detect_single_page_26_mapping(
     return result
 
 
+def _fit_geometric_minimap_axis(
+    projection: np.ndarray,
+    *,
+    pitch_min: int,
+    pitch_max: int,
+    minimum_coverage: float = 0.78,
+) -> Optional[dict]:
+    """Fit a near-periodic sequence of faint grid lines to a 1-D projection.
+
+    The selected mini-map may have broken borders and no per-cell contours.
+    Projection autocorrelation estimates the cell pitch; a phase search then
+    finds the longest well-supported sequence of grid lines. The support at
+    the first and last line is checked independently so a dark map outline
+    cannot masquerade as an entire grid by itself.
+    """
+    values = np.asarray(projection, dtype=np.float64).reshape(-1)
+    length = int(values.size)
+    if length < 32 or pitch_max < pitch_min:
+        return None
+
+    centred = values - float(np.mean(values))
+    autocorrelation = np.correlate(centred, centred, mode="full")[length - 1:]
+    normalizer = max(float(autocorrelation[0]), 1e-9)
+    pitch_candidates = []
+    for pitch in range(max(2, int(pitch_min)), min(int(pitch_max), length // 2) + 1):
+        correlation = float(autocorrelation[pitch] / normalizer)
+        pitch_candidates.append((correlation, pitch))
+    if not pitch_candidates:
+        return None
+    autocorrelation_score, pitch = max(pitch_candidates)
+    if autocorrelation_score < 0.055:
+        return None
+
+    best = None
+    max_lines = min(10, int((length - 4) // max(pitch, 1)) + 1)
+    for line_count in range(3, max_lines + 1):
+        coverage = float((line_count - 1) * pitch / max(length, 1))
+        if coverage < minimum_coverage or coverage > 0.98:
+            continue
+
+        best_phase = None
+        for phase in np.arange(1.0, float(pitch), 0.25):
+            positions = phase + np.arange(line_count, dtype=np.float64) * pitch
+            if positions[-1] >= length - 1:
+                continue
+            support = []
+            for position in positions:
+                centre = int(round(position))
+                left = max(0, centre - 2)
+                right = min(length, centre + 3)
+                support.append(float(np.max(values[left:right])) if right > left else 0.0)
+            mean_support = float(np.mean(support))
+            minimum_support = float(np.min(support))
+            candidate = (
+                mean_support,
+                minimum_support,
+                float(phase),
+                positions,
+                support,
+                coverage,
+            )
+            if best_phase is None or candidate[0] > best_phase[0]:
+                best_phase = candidate
+
+        if best_phase is None:
+            continue
+        mean_support, minimum_support, phase, positions, support, coverage = best_phase
+        if mean_support < 0.075:
+            continue
+        if minimum_support < max(0.045, 0.15 * mean_support):
+            continue
+
+        candidate = {
+            "line_count": int(line_count),
+            "pitch_px": float(pitch),
+            "phase_px": float(phase),
+            "positions_px": [int(round(value)) for value in positions],
+            "mean_support": float(mean_support),
+            "minimum_support": float(minimum_support),
+            "coverage": float(coverage),
+            "autocorrelation": float(autocorrelation_score),
+            "line_support": [float(value) for value in support],
+        }
+        # The mini-map's outer boundaries are important. Prefer the largest
+        # supported span; mean line strength breaks ties between equal spans.
+        if (
+            best is None
+            or candidate["coverage"] > best["coverage"] + 1e-9
+            or (
+                abs(candidate["coverage"] - best["coverage"]) <= 1e-9
+                and candidate["mean_support"] > best["mean_support"]
+            )
+        ):
+            best = candidate
+    return best
+
+
+def _auto_detect_geometric_lattice_hatch_mapping(
+    images: Sequence[np.ndarray],
+    start_page: int,
+    dpi: int,
+    probe_dpi: int,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[dict]:
+    """Recover a faint, irregular-occupancy mini-map from all selected pages.
+
+    Unlike a box detector, this path reconstructs the underlying cell lattice
+    from repeated horizontal/vertical line evidence in the cross-page median.
+    The lattice may contain empty slots. A global page-to-slot assignment is
+    then solved from the moving dark hatch inside each candidate cell.
+    """
+    page_count = len(images)
+    if page_count < 8:
+        return None
+
+    # These are broad lower-right search windows, not cell coordinates.
+    # Multiple windows absorb small layout shifts and PDF page-size variants.
+    candidate_regions = (
+        (0.63, 0.79, 0.33, 0.16),
+        (0.61, 0.77, 0.36, 0.19),
+        (0.60, 0.75, 0.38, 0.21),
+        (0.58, 0.73, 0.40, 0.23),
+    )
+    scale_out = float(dpi) / float(probe_dpi)
+    best_result = None
+    best_quality = -1.0
+
+    for region_index, (rx, ry, rw, rh) in enumerate(candidate_regions):
+        first = _ensure_bgr_u8(images[0])
+        page_h, page_w = first.shape[:2]
+        crop_x = int(round(rx * page_w))
+        crop_y = int(round(ry * page_h))
+        crop_w = int(round(rw * page_w))
+        crop_h = int(round(rh * page_h))
+        if crop_w < 80 or crop_h < 60 or crop_x + crop_w > page_w or crop_y + crop_h > page_h:
+            continue
+
+        page_crops = []
+        gray_crops = []
+        for image in images:
+            page = _ensure_bgr_u8(image)
+            ph, pw = page.shape[:2]
+            px = int(round(rx * pw))
+            py = int(round(ry * ph))
+            pw_crop = max(10, int(round(rw * pw)))
+            ph_crop = max(10, int(round(rh * ph)))
+            if px + pw_crop > pw or py + ph_crop > ph:
+                page_crops = []
+                break
+            crop = page[py:py + ph_crop, px:px + pw_crop]
+            if crop.size == 0:
+                page_crops = []
+                break
+            if crop.shape[:2] != (crop_h, crop_w):
+                crop = cv2.resize(
+                    crop, (crop_w, crop_h),
+                    interpolation=cv2.INTER_AREA if crop.shape[0] > crop_h else cv2.INTER_CUBIC,
+                )
+            page_crops.append(crop)
+            gray_crops.append(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
+        if len(page_crops) != page_count:
+            continue
+
+        # The cross-page median suppresses a hatch that moves from cell to cell,
+        # while retaining the static thin grid and the fixed map outline.
+        median_gray = np.median(np.stack(gray_crops, axis=0), axis=0).astype(np.uint8)
+        median_h, median_w = median_gray.shape
+
+        # Trim the outer text and page annotations around the mini-map. These
+        # are proportions of the search window, not expected cell boundaries.
+        inner_x0 = int(round(0.17 * median_w))
+        inner_x1 = int(round(0.84 * median_w))
+        inner_y0 = int(round(0.25 * median_h))
+        inner_y1 = int(round(0.99 * median_h))
+        grid_gray = median_gray[inner_y0:inner_y1, inner_x0:inner_x1]
+        if grid_gray.shape[1] < 80 or grid_gray.shape[0] < 60:
+            continue
+
+        grid_h, grid_w = grid_gray.shape
+        grid_binary = (grid_gray < 254).astype(np.float32)
+        projection_x = np.convolve(
+            grid_binary.sum(axis=0) / max(grid_h, 1),
+            np.ones(5, dtype=np.float32) / 5.0,
+            mode="same",
+        )
+        projection_y = np.convolve(
+            grid_binary.sum(axis=1) / max(grid_w, 1),
+            np.ones(5, dtype=np.float32) / 5.0,
+            mode="same",
+        )
+
+        # Square-ish index cells give a useful cross-axis prior. Estimating X
+        # first avoids mistaking a long segment of the static map outline for a
+        # second horizontal grid period.
+        x_fit = _fit_geometric_minimap_axis(
+            projection_x,
+            pitch_min=max(6, int(round(grid_w * 0.09))),
+            pitch_max=max(8, int(round(grid_w * 0.22))),
+        )
+        if x_fit is None:
+            continue
+        pitch_x = float(x_fit["pitch_px"])
+        y_fit = _fit_geometric_minimap_axis(
+            projection_y,
+            pitch_min=max(6, int(round(max(grid_h * 0.10, pitch_x * 0.72)))),
+            pitch_max=max(8, int(round(min(grid_h * 0.35, pitch_x * 1.36)))),
+        )
+        if y_fit is None:
+            continue
+        pitch_y = float(y_fit["pitch_px"])
+        cell_aspect = pitch_x / max(pitch_y, 1.0)
+        if not 0.62 <= cell_aspect <= 1.40:
+            continue
+
+        x_edges = list(map(int, x_fit["positions_px"]))
+        y_edges = list(map(int, y_fit["positions_px"]))
+        columns = len(x_edges) - 1
+        rows = len(y_edges) - 1
+        slot_count = columns * rows
+        occupancy_ratio = float(page_count / max(slot_count, 1))
+        if (
+            columns < 3 or rows < 2
+            or slot_count < page_count
+            or slot_count > min(48, int(math.ceil(page_count * 1.75)))
+            or occupancy_ratio < 0.52
+        ):
+            continue
+
+        # Score the moving hatch independently inside every theoretical slot.
+        # The empty positions in an irregular map stay available as candidates;
+        # the one-to-one assignment will leave them unused if they have no
+        # page-specific activity.
+        score_thresholds = (180, 195, 210, 225, 235)
+        threshold_results = []
+        for dark_threshold in score_thresholds:
+            score_matrix = np.zeros((page_count, slot_count), dtype=np.float64)
+            for page_index, gray in enumerate(gray_crops):
+                # Match the median crop's internal coordinate system exactly.
+                if gray.shape != median_gray.shape:
+                    gray = cv2.resize(gray, (median_w, median_h), interpolation=cv2.INTER_AREA)
+                grid_page = gray[inner_y0:inner_y1, inner_x0:inner_x1]
+                for row_index in range(rows):
+                    for column_index in range(columns):
+                        x0, x1 = x_edges[column_index], x_edges[column_index + 1]
+                        y0, y1 = y_edges[row_index], y_edges[row_index + 1]
+                        cell_w = x1 - x0
+                        cell_h = y1 - y0
+                        margin_x = max(1, int(round(cell_w * 0.12)))
+                        margin_y = max(1, int(round(cell_h * 0.12)))
+                        patch = grid_page[
+                            y0 + margin_y:y1 - margin_y,
+                            x0 + margin_x:x1 - margin_x,
+                        ]
+                        if patch.size == 0:
+                            continue
+                        slot_index = row_index * columns + column_index
+                        score_matrix[page_index, slot_index] = float(
+                            np.mean(patch < dark_threshold)
+                        )
+
+            assignment = _assign_hatched_cells_globally(
+                score_matrix, cross_page_baseline=True
+            )
+            if assignment is None or not assignment.get("confidence"):
+                continue
+            min_activity = float(assignment["minimum_assigned_activity"])
+            min_share = float(assignment["minimum_assignment_share"])
+            quality = (
+                min_activity
+                + 0.15 * min_share
+                + 0.025 * float(x_fit["mean_support"])
+                + 0.025 * float(y_fit["mean_support"])
+            )
+            threshold_results.append((
+                quality, int(dark_threshold), score_matrix, assignment,
+            ))
+
+        if not threshold_results:
+            _log(
+                log,
+                f"Геометрическая мини-схема, область {region_index + 1}: "
+                f"решётка {columns}×{rows} найдена, но межстраничное назначение "
+                "активных ячеек недостаточно уверенное."
+            )
+            continue
+
+        quality, selected_threshold, score_matrix, assignment = max(
+            threshold_results, key=lambda item: item[0]
+        )
+        assigned_slots = [int(value) for value in assignment["assigned_indices"]]
+        if len(set(assigned_slots)) != page_count:
+            continue
+        active_slots = sorted(set(assigned_slots))
+        slot_to_cell = {
+            slot_index: cell_index
+            for cell_index, slot_index in enumerate(active_slots)
+        }
+        active_cell_indices = [
+            int(slot_to_cell[slot_index]) for slot_index in assigned_slots
+        ]
+
+        cell_widths = [
+            x_edges[column_index + 1] - x_edges[column_index]
+            for column_index in range(columns)
+        ]
+        cell_heights = [
+            y_edges[row_index + 1] - y_edges[row_index]
+            for row_index in range(rows)
+        ]
+        grid_x0 = inner_x0 + x_edges[0]
+        grid_y0 = inner_y0 + y_edges[0]
+        grid_width = x_edges[-1] - x_edges[0]
+        grid_height = y_edges[-1] - y_edges[0]
+
+        # Translate the fitted crop coordinates back to page coordinates.
+        page_grid_x = crop_x + grid_x0
+        page_grid_y = crop_y + grid_y0
+        norm_rect = (
+            page_grid_x / max(page_w, 1),
+            page_grid_y / max(page_h, 1),
+            grid_width / max(page_w, 1),
+            grid_height / max(page_h, 1),
+        )
+        mini_rect = tuple(int(round(value * scale_out)) for value in (
+            page_grid_x, page_grid_y, grid_width, grid_height
+        ))
+
+        sheet_cells = []
+        for page_index, slot_index in enumerate(assigned_slots):
+            row_index, column_index = divmod(slot_index, columns)
+            cell_x = x_edges[column_index] - x_edges[0]
+            cell_y = y_edges[row_index] - y_edges[0]
+            cell_w = x_edges[column_index + 1] - x_edges[column_index]
+            cell_h = y_edges[row_index + 1] - y_edges[row_index]
+            sheet_cells.append((
+                int(round(cell_x * scale_out)),
+                int(round(cell_y * scale_out)),
+                max(8, int(round(cell_w * scale_out))),
+                max(8, int(round(cell_h * scale_out))),
+                int(page_index + 1),
+            ))
+        sheet_cells.sort(key=lambda item: item[4])
+
+        page_minimap_rects = []
+        for image in images:
+            ph, pw = image.shape[:2]
+            page_minimap_rects.append((
+                int(round(norm_rect[0] * pw * scale_out)),
+                int(round(norm_rect[1] * ph * scale_out)),
+                max(8, int(round(norm_rect[2] * pw * scale_out))),
+                max(8, int(round(norm_rect[3] * ph * scale_out))),
+            ))
+
+        assigned_activity = list(assignment["assigned_activity"])
+        assigned_raw = list(assignment["assigned_raw_scores"])
+        assignment_shares = list(assignment["assignment_shares"])
+        minimum_activity = float(min(assigned_activity))
+        minimum_raw = float(min(assigned_raw))
+        minimum_share = float(min(assignment_shares))
+        row_counts = [
+            sum(1 for slot in active_slots if slot // columns == row_index)
+            for row_index in range(rows)
+        ]
+        row_counts = [value for value in row_counts if value > 0]
+
+        result = {
+            "mini_rect": mini_rect,
+            "page_minimap_rects": page_minimap_rects,
+            "sheet_cells": sheet_cells,
+            "page_sheet_numbers": list(range(1, page_count + 1)),
+            "minimap_cell_count": page_count,
+            "active_cell_indices": active_cell_indices,
+            "probe_dpi": int(probe_dpi),
+            "template_match_scores": [1.0 for _ in images],
+            "active_cell_scores": [round(float(value), 4) for value in assigned_activity],
+            "active_cell_score_ratios": [round(float(value), 4) for value in assignment_shares],
+            "grid_row_counts": row_counts,
+            "method": "cross_page_geometric_lattice_hatch",
+            "mapping_strategy": "cross_page_median_lattice_and_global_hatch_assignment",
+            "geometry_diagnostics": {
+                "candidate_region_normalized": [rx, ry, rw, rh],
+                "inner_grid_rect_in_candidate_px": [
+                    inner_x0, inner_y0, grid_w, grid_h
+                ],
+                "grid_columns": int(columns),
+                "grid_rows": int(rows),
+                "theoretical_slot_count": int(slot_count),
+                "assigned_slot_indices_row_major": active_slots,
+                "active_slots_per_row": row_counts,
+                "x_axis_fit": x_fit,
+                "y_axis_fit": y_fit,
+                "dark_density_threshold": int(selected_threshold),
+                "cross_page_activity_matrix": np.round(score_matrix, 4).tolist(),
+                "coordinate_system": "cross_page_median_geometric_lattice",
+            },
+            "confidence": {
+                "minimum_template_match": 1.0,
+                "minimum_active_cell_score": minimum_activity,
+                "minimum_active_cell_raw_score": minimum_raw,
+                "minimum_active_cell_ratio": minimum_share,
+                "grid_cell_count": int(page_count),
+                "grid_row_count": int(len(row_counts)),
+                "minimum_grid_consensus_coverage": 1.0,
+                "global_one_to_one_assignment": True,
+                "minimum_assignment_share": minimum_share,
+            },
+        }
+
+        if quality > best_quality:
+            best_quality = quality
+            best_result = result
+        _log(
+            log,
+            f"Геометрическая мини-схема, область {region_index + 1}: "
+            f"восстановлена решётка {columns}×{rows} ({slot_count} позиций), "
+            f"активны {page_count} ячеек в строках {row_counts}; "
+            f"шаг X/Y {pitch_x:.1f}/{pitch_y:.1f} px; "
+            f"минимальная активность {minimum_activity:.3f}, "
+            f"минимальная доля назначения {minimum_share:.2f}."
+        )
+
+    if best_result is not None:
+        _log(
+            log,
+            "Мини-схема распознана по общей геометрии всех страниц и различиям "
+            "активной штриховки; OCR и цвет активной отметки не использовались."
+        )
+    return best_result
+
+
 def _auto_detect_dark_hatched_grid_mapping(
     images: Sequence[np.ndarray],
     start_page: int,
@@ -4149,6 +4579,16 @@ def _auto_detect_minimap_mapping_uncached(
                 )
             return red_outline_result
 
+    # Faint outline indices may not produce reliable individual contours.
+    # Recover their grid geometry from the cross-page median first, then assign
+    # moving hatch evidence globally to the theoretical lattice slots.
+    geometric_lattice_result = _auto_detect_geometric_lattice_hatch_mapping(
+        images, start_page=start_page, dpi=dpi,
+        probe_dpi=probe_dpi, log=log,
+    )
+    if geometric_lattice_result is not None:
+        return geometric_lattice_result
+
     # Dark/black hatched thumbnails use cross-page cell consensus.  This path
     # is location-independent and intentionally runs before fixed ROI search.
     dark_hatched_result = _auto_detect_dark_hatched_grid_mapping(
@@ -4290,7 +4730,7 @@ def _auto_detect_minimap_mapping_uncached(
     )
 
 
-_MINIMAP_CACHE_SCHEMA = 8
+_MINIMAP_CACHE_SCHEMA = 9
 
 
 def _minimap_cache_root() -> Path:
