@@ -43,6 +43,10 @@ jobs:
         run: xvfb-run -a python -m unittest discover -s tests -p "test_preview_window.py" -v
       - name: Test partial minimap observations
         run: python -m unittest discover -s tests -p "test_partial_dark_hatched_minimap.py" -v
+      - name: Test minimap geometry consensus and page-difference mapping
+        run: python -m unittest discover -s tests -p "test_auto_minimap.py" -v
+      - name: Test minimap UI workflow
+        run: xvfb-run -a python -m unittest discover -s tests -p "test_ui_workflow.py" -v
       - name: Run real nine-page PDF recognition and assembly
         run: python examples/run_sample_46a60760.py
       - name: Upload stitched image and diagnostics
