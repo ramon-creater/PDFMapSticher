@@ -1389,12 +1389,12 @@ class PDFMapStitcherApp(tk.Tk):
         self.auto_button.pack(side="right", padx=(10, 0))
         self.assist_button = ttk.Button(
             auto_frame,
-            text="Выделить область мини-схемы...",
+            text="Выделить мини-схему",
             command=self._select_minimap_for_assisted_auto,
             state="disabled",
         )
         self.manual_toggle_button = ttk.Button(
-            auto_frame, text="Скрыть ручную настройку", command=self.toggle_manual_section, state="normal"
+            auto_frame, text="Скрыть", command=self.toggle_manual_section, state="normal"
         )
         # The intermediate ROI-assistance button is shown only when the
         # location-independent automatic search cannot identify the mini-map.
@@ -1762,7 +1762,7 @@ class PDFMapStitcherApp(tk.Tk):
                         self.assist_button.pack_forget()
                         self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
                         self.manual_section_visible = True
-                        self.manual_toggle_button.configure(state="normal", text="Скрыть ручную настройку")
+                        self.manual_toggle_button.configure(state="normal", text="Скрыть")
                         self.manual_toggle_button.pack(side="right", padx=(8, 0))
                         self.auto_status_label.configure(
                             text=(
@@ -1785,7 +1785,7 @@ class PDFMapStitcherApp(tk.Tk):
         else:
             self.manual_frame.pack(fill="x", pady=(0, 8), before=self.output_frame)
             self.manual_section_visible = True
-            self.manual_toggle_button.configure(text="Скрыть ручную настройку")
+            self.manual_toggle_button.configure(text="Скрыть")
 
     def choose_output_dir(self):
         initial = self.output_dir.get() or (str(Path(self.pdf_path.get()).parent) if self.pdf_path.get() else str(Path.home()))
