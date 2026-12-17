@@ -47,6 +47,8 @@ jobs:
         run: python -m unittest discover -s tests -p "test_auto_minimap.py" -v
       - name: Test minimap UI workflow
         run: xvfb-run -a python -m unittest discover -s tests -p "test_ui_workflow.py" -v
+      - name: Diagnose the new 1482 minimap document
+        run: python examples/diagnose_1482_minimap.py
       - name: Run real nine-page PDF recognition and assembly
         run: python examples/run_sample_46a60760.py
       - name: Upload stitched image and diagnostics
@@ -54,6 +56,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: minimap-regression-46a60760
-          path: test-output/46a60760/
+          path: test-output/
           if-no-files-found: warn
           retention-days: 14
