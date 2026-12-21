@@ -1138,7 +1138,10 @@ class LayoutPreviewWindow(tk.Toplevel):
                 "RGBA", (buffer_width, buffer_height), (0, 0, 0, 0)
             )
         else:
-            self._zoom_proxy_buffer.paste((0, 0, 0, 0))
+            self._zoom_proxy_buffer.paste(
+                (0, 0, 0, 0),
+                box=(0, 0, self._zoom_proxy_buffer.width, self._zoom_proxy_buffer.height),
+            )
 
         # Composite every frame into the same reusable backing store.
         self._zoom_proxy_buffer.alpha_composite(frame)
