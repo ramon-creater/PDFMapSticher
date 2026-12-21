@@ -265,26 +265,25 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         self.root.mainloop()
         self.assertAlmostEqual(window.zoom, initial_zoom)
 
-    def test_zoom_uses_multiple_intermediate_frames_and_finishes_with_sharp_render(self):
+    def test_zoom_uses_one_proxy_for_transition_and_one_final_quality_render(self):
         from unittest.mock import patch
 
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
-        frames = []
-        original_render = window._render_visible_canvas
-
-        def record_render():
-            frames.append(window.zoom)
-            original_render()
-
-        with patch.object(window, "_render_visible_canvas", side_effect=record_render):
+        with patch.object(
+            window, "_show_zoom_proxy", wraps=window._show_zoom_proxy
+        ) as proxy_frames, patch.object(
+            window, "_render_visible_canvas", wraps=window._render_visible_canvas
+        ) as final_render:
             window.change_zoom(1.15)
             self.root.after(180, self.root.quit)
             self.root.mainloop()
 
-        self.assertGreaterEqual(len(frames), window._zoom_animation_steps)
-        self.assertAlmostEqual(frames[-1], 1.15)
+        self.assertEqual(proxy_frames.call_count, window._zoom_animation_steps)
+        final_render.assert_called_once()
+        self.assertAlmostEqual(window.zoom, 1.15)
         self.assertIsNone(window._zoom_animation_after_id)
+        self.assertIsNone(window._zoom_proxy_item)
 
 
     def test_mouse_wheel_zoom_keeps_the_point_under_the_cursor_fixed(self):
