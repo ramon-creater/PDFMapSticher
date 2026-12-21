@@ -946,6 +946,19 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.configure(scrollregion=(min_x, min_y, max_x, max_y))
 
     def fit_image(self):
+        # The fit command is an immediate, deliberate view reset; cancel any
+        # temporary zoom proxy so it cannot overwrite the fitted view later.
+        if self._zoom_animation_after_id is not None:
+            try:
+                self.after_cancel(self._zoom_animation_after_id)
+            except tk.TclError:
+                pass
+            self._zoom_animation_after_id = None
+        self._zoom_animation_generation += 1
+        self._zoom_animating = False
+        self.canvas.delete("zoom_proxy")
+        self._zoom_proxy_item = None
+        self._zoom_proxy_photo = None
         self.update_idletasks()
         available_width = max(350, self.canvas.winfo_width() - 20)
         available_height = max(250, self.canvas.winfo_height() - 20)
@@ -965,7 +978,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         left, top, right, bottom = self._current_render_bounds()
         logical_width = max(1, int(math.ceil(right - left)))
         logical_height = max(1, int(math.ceil(bottom - top)))
-        composite = Image.new("RGBA", (logical_width, logical_height), (244, 244, 244, 255))
+        proxy_scale = 0.5
+        proxy_width = max(1, int(math.ceil(logical_width * proxy_scale)))
+        proxy_height = max(1, int(math.ceil(logical_height * proxy_scale)))
+        proxy = Image.new("RGBA", (proxy_width, proxy_height), (244, 244, 244, 255))
 
         for index, panel in enumerate(self._panel_arrays):
             x, y, panel_right, panel_bottom = self._panel_canvas_bounds(index)
@@ -982,22 +998,17 @@ class LayoutPreviewWindow(tk.Toplevel):
                 panel, (crop_left, crop_top, crop_right, crop_bottom)
             )
             target_size = (
-                max(1, int(round(tile.width * self.zoom))),
-                max(1, int(round(tile.height * self.zoom))),
+                max(1, int(round(tile.width * self.zoom * proxy_scale))),
+                max(1, int(round(tile.height * self.zoom * proxy_scale))),
             )
             if tile.size != target_size:
                 tile = tile.resize(target_size, Image.Resampling.BILINEAR)
-            paste_x = int(round(x + crop_left * self.zoom - left))
-            paste_y = int(round(y + crop_top * self.zoom - top))
-            composite.alpha_composite(tile, (paste_x, paste_y))
+            paste_x = int(round((x + crop_left * self.zoom - left) * proxy_scale))
+            paste_y = int(round((y + crop_top * self.zoom - top) * proxy_scale))
+            proxy.alpha_composite(tile, (paste_x, paste_y))
 
-        # Animation deliberately uses a half-resolution proxy. It is not a
-        # deliverable image; full-resolution tiles are rendered once at the end.
-        proxy_size = (
-            max(1, logical_width // 2),
-            max(1, logical_height // 2),
-        )
-        proxy = composite.resize(proxy_size, Image.Resampling.BILINEAR)
+        # The proxy is built at half the viewport resolution from the outset.
+        # It is only a motion placeholder; final tiles retain full quality.
         return proxy, (logical_width, logical_height), (left, top)
 
     def _show_zoom_proxy(self, proxy, logical_size, origin, scale_ratio):
