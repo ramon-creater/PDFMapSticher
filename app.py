@@ -454,6 +454,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._zoom_animation_duration_ms = 90
         self._zoom_proxy_item = None
         self._zoom_proxy_photo = None
+        self._zoom_proxy_source = None
+        self._zoom_proxy_logical_size = None
+        self._zoom_proxy_origin = None
+        self._zoom_proxy_base_zoom = None
         self._render_debounce_ms = 40
         self._render_overscan_fraction = 0.20
         self._tile_photo_cache = OrderedDict()
@@ -959,6 +963,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.delete("zoom_proxy")
         self._zoom_proxy_item = None
         self._zoom_proxy_photo = None
+        self._zoom_proxy_source = None
+        self._zoom_proxy_logical_size = None
+        self._zoom_proxy_origin = None
+        self._zoom_proxy_base_zoom = None
         self.update_idletasks()
         available_width = max(350, self.canvas.winfo_width() - 20)
         available_height = max(250, self.canvas.winfo_height() - 20)
@@ -974,51 +982,82 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._schedule_render(0)
 
     def _build_zoom_proxy(self):
-        """Compose one low-resolution snapshot of the current viewport for animation."""
+        """Compose a low-resolution proxy from tiles already displayed on canvas."""
         left, top, right, bottom = self._current_render_bounds()
         logical_width = max(1, int(math.ceil(right - left)))
         logical_height = max(1, int(math.ceil(bottom - top)))
         proxy_scale = 0.5
-        proxy_width = max(1, int(math.ceil(logical_width * proxy_scale)))
-        proxy_height = max(1, int(math.ceil(logical_height * proxy_scale)))
-        proxy = Image.new("RGBA", (proxy_width, proxy_height), (244, 244, 244, 255))
+        proxy = Image.new(
+            "RGBA",
+            (
+                max(1, int(math.ceil(logical_width * proxy_scale))),
+                max(1, int(math.ceil(logical_height * proxy_scale))),
+            ),
+            (244, 244, 244, 255),
+        )
 
-        for index, panel in enumerate(self._panel_arrays):
-            x, y, panel_right, panel_bottom = self._panel_canvas_bounds(index)
-            if (panel_right <= left or x >= right or panel_bottom <= top or y >= bottom):
-                continue
-            panel_width, panel_height = self._panel_sizes[index]
-            crop_left = max(0, int(math.floor((left - x) / self.zoom)))
-            crop_top = max(0, int(math.floor((top - y) / self.zoom)))
-            crop_right = min(panel_width, int(math.ceil((right - x) / self.zoom)))
-            crop_bottom = min(panel_height, int(math.ceil((bottom - y) / self.zoom)))
-            if crop_right <= crop_left or crop_bottom <= crop_top:
-                continue
-            tile = self._prepare_visible_crop(
-                panel, (crop_left, crop_top, crop_right, crop_bottom)
-            )
-            target_size = (
-                max(1, int(round(tile.width * self.zoom * proxy_scale))),
-                max(1, int(round(tile.height * self.zoom * proxy_scale))),
-            )
-            if tile.size != target_size:
-                tile = tile.resize(target_size, Image.Resampling.BILINEAR)
-            paste_x = int(round((x + crop_left * self.zoom - left) * proxy_scale))
-            paste_y = int(round((y + crop_top * self.zoom - top) * proxy_scale))
-            # Explicit clipping also handles fractional zoom rounding at the
-            # proxy edges without relying on Pillow's negative-destination path.
-            clip_left = max(0, -paste_x)
-            clip_top = max(0, -paste_y)
-            clip_right = min(tile.width, proxy.width - paste_x)
-            clip_bottom = min(tile.height, proxy.height - paste_y)
-            if clip_right > clip_left and clip_bottom > clip_top:
-                visible_tile = tile.crop((clip_left, clip_top, clip_right, clip_bottom))
-                proxy.alpha_composite(
-                    visible_tile, (max(0, paste_x), max(0, paste_y))
+        copied_tiles = 0
+        # These PhotoImages are the exact pixels currently on screen. Copying
+        # them avoids reprocessing the original panel arrays just to animate.
+        for index, panel_items in self._canvas_items.items():
+            tile_items = panel_items.get("tiles", [])
+            photos = self._panel_photo_refs.get(index, [])
+            for (image_id, _tile_left, _tile_top), photo in zip(tile_items, photos):
+                coords = self.canvas.coords(image_id)
+                if len(coords) < 2:
+                    continue
+                tile_x, tile_y = float(coords[0]), float(coords[1])
+                tile_right = tile_x + photo.width()
+                tile_bottom = tile_y + photo.height()
+                if (tile_right <= left or tile_x >= right
+                        or tile_bottom <= top or tile_y >= bottom):
+                    continue
+
+                tile = ImageTk.getimage(photo).convert("RGBA")
+                crop_left = max(0, int(math.floor(left - tile_x)))
+                crop_top = max(0, int(math.floor(top - tile_y)))
+                crop_right = min(tile.width, int(math.ceil(right - tile_x)))
+                crop_bottom = min(tile.height, int(math.ceil(bottom - tile_y)))
+                if crop_right <= crop_left or crop_bottom <= crop_top:
+                    continue
+                tile = tile.crop((crop_left, crop_top, crop_right, crop_bottom))
+                target_size = (
+                    max(1, int(round(tile.width * proxy_scale))),
+                    max(1, int(round(tile.height * proxy_scale))),
                 )
+                if tile.size != target_size:
+                    tile = tile.resize(target_size, Image.Resampling.BILINEAR)
+                paste_x = int(round((tile_x + crop_left - left) * proxy_scale))
+                paste_y = int(round((tile_y + crop_top - top) * proxy_scale))
+                proxy.alpha_composite(tile, (paste_x, paste_y))
+                copied_tiles += 1
 
-        # The proxy is built at half the viewport resolution from the outset.
-        # It is only a motion placeholder; final tiles retain full quality.
+        # A first render can still be pending when the user immediately zooms.
+        # In that rare case, fall back to a source-derived proxy for this gesture.
+        if copied_tiles == 0:
+            for index, panel in enumerate(self._panel_arrays):
+                x, y, panel_right, panel_bottom = self._panel_canvas_bounds(index)
+                if (panel_right <= left or x >= right or panel_bottom <= top or y >= bottom):
+                    continue
+                panel_width, panel_height = self._panel_sizes[index]
+                crop_left = max(0, int(math.floor((left - x) / self.zoom)))
+                crop_top = max(0, int(math.floor((top - y) / self.zoom)))
+                crop_right = min(panel_width, int(math.ceil((right - x) / self.zoom)))
+                crop_bottom = min(panel_height, int(math.ceil((bottom - y) / self.zoom)))
+                if crop_right <= crop_left or crop_bottom <= crop_top:
+                    continue
+                tile = self._prepare_visible_crop(
+                    panel, (crop_left, crop_top, crop_right, crop_bottom)
+                )
+                target_size = (
+                    max(1, int(round(tile.width * self.zoom * proxy_scale))),
+                    max(1, int(round(tile.height * self.zoom * proxy_scale))),
+                )
+                tile = tile.resize(target_size, Image.Resampling.BILINEAR)
+                paste_x = int(round((x + crop_left * self.zoom - left) * proxy_scale))
+                paste_y = int(round((y + crop_top * self.zoom - top) * proxy_scale))
+                proxy.alpha_composite(tile, (max(0, paste_x), max(0, paste_y)))
+
         return proxy, (logical_width, logical_height), (left, top)
 
     def _show_zoom_proxy(self, proxy, logical_size, origin, scale_ratio):
@@ -1062,9 +1101,16 @@ class LayoutPreviewWindow(tk.Toplevel):
                 pass
             self._render_after_id = None
 
-        # Create a single half-resolution proxy once. Hide the expensive tile
-        # canvas items while it is animated; do not rebuild them per frame.
-        proxy, logical_size, origin = self._build_zoom_proxy()
+        # Reuse the same base snapshot throughout a rapid wheel-scroll burst.
+        # Its position is transformed by the absolute zoom relative to the
+        # snapshot's base zoom, so no intermediate panel rendering is needed.
+        if self._zoom_proxy_source is None:
+            (
+                self._zoom_proxy_source,
+                self._zoom_proxy_logical_size,
+                self._zoom_proxy_origin,
+            ) = self._build_zoom_proxy()
+            self._zoom_proxy_base_zoom = start_zoom
         self.canvas.itemconfigure("rendered", state="hidden")
         self.canvas.delete("zoom_proxy")
         self._zoom_proxy_item = None
@@ -1082,12 +1128,18 @@ class LayoutPreviewWindow(tk.Toplevel):
             eased = progress * progress * (3.0 - 2.0 * progress)
             self.zoom = start_zoom + (target_zoom - start_zoom) * eased
             ratio = self.zoom / start_zoom
+            proxy_ratio = self.zoom / self._zoom_proxy_base_zoom
             self._update_scrollregion()
             _restore_canvas_zoom_anchor(
                 self.canvas, anchor_screen, anchor_canvas, ratio
             )
             self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
-            self._show_zoom_proxy(proxy, logical_size, origin, ratio)
+            self._show_zoom_proxy(
+                self._zoom_proxy_source,
+                self._zoom_proxy_logical_size,
+                self._zoom_proxy_origin,
+                proxy_ratio,
+            )
 
             if step < steps:
                 try:
@@ -1102,6 +1154,10 @@ class LayoutPreviewWindow(tk.Toplevel):
                 self.canvas.delete("zoom_proxy")
                 self._zoom_proxy_item = None
                 self._zoom_proxy_photo = None
+                self._zoom_proxy_source = None
+                self._zoom_proxy_logical_size = None
+                self._zoom_proxy_origin = None
+                self._zoom_proxy_base_zoom = None
                 # Final high-quality source tiles are generated exactly once.
                 self._render_visible_canvas()
 
@@ -1360,6 +1416,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.delete("zoom_proxy")
         self._zoom_proxy_item = None
         self._zoom_proxy_photo = None
+        self._zoom_proxy_source = None
+        self._zoom_proxy_logical_size = None
+        self._zoom_proxy_origin = None
+        self._zoom_proxy_base_zoom = None
         try:
             self.grab_release()
         except tk.TclError:
