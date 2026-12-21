@@ -1005,7 +1005,17 @@ class LayoutPreviewWindow(tk.Toplevel):
                 tile = tile.resize(target_size, Image.Resampling.BILINEAR)
             paste_x = int(round((x + crop_left * self.zoom - left) * proxy_scale))
             paste_y = int(round((y + crop_top * self.zoom - top) * proxy_scale))
-            proxy.alpha_composite(tile, (paste_x, paste_y))
+            # Explicit clipping also handles fractional zoom rounding at the
+            # proxy edges without relying on Pillow's negative-destination path.
+            clip_left = max(0, -paste_x)
+            clip_top = max(0, -paste_y)
+            clip_right = min(tile.width, proxy.width - paste_x)
+            clip_bottom = min(tile.height, proxy.height - paste_y)
+            if clip_right > clip_left and clip_bottom > clip_top:
+                visible_tile = tile.crop((clip_left, clip_top, clip_right, clip_bottom))
+                proxy.alpha_composite(
+                    visible_tile, (max(0, paste_x), max(0, paste_y))
+                )
 
         # The proxy is built at half the viewport resolution from the outset.
         # It is only a motion placeholder; final tiles retain full quality.
