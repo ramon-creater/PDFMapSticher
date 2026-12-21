@@ -1124,9 +1124,12 @@ class LayoutPreviewWindow(tk.Toplevel):
         height = max(1, int(round(logical_size[1] * scale_ratio)))
         frame = proxy.resize((width, height), Image.Resampling.BILINEAR)
 
-        if (self._zoom_proxy_buffer is None
-                or width > self._zoom_proxy_buffer.width
-                or height > self._zoom_proxy_buffer.height):
+        needs_new_photo = (
+            self._zoom_proxy_buffer is None
+            or width > self._zoom_proxy_buffer.width
+            or height > self._zoom_proxy_buffer.height
+        )
+        if needs_new_photo:
             old_width = self._zoom_proxy_buffer.width if self._zoom_proxy_buffer else 0
             old_height = self._zoom_proxy_buffer.height if self._zoom_proxy_buffer else 0
             buffer_width = max(width, int(old_width * 1.25))
@@ -1134,6 +1137,12 @@ class LayoutPreviewWindow(tk.Toplevel):
             self._zoom_proxy_buffer = Image.new(
                 "RGBA", (buffer_width, buffer_height), (0, 0, 0, 0)
             )
+        else:
+            self._zoom_proxy_buffer.paste((0, 0, 0, 0))
+
+        # Composite every frame into the same reusable backing store.
+        self._zoom_proxy_buffer.alpha_composite(frame)
+        if needs_new_photo:
             self._zoom_proxy_photo = ImageTk.PhotoImage(
                 self._zoom_proxy_buffer, master=self.canvas
             )
@@ -1142,15 +1151,7 @@ class LayoutPreviewWindow(tk.Toplevel):
                     self._zoom_proxy_item, image=self._zoom_proxy_photo
                 )
         else:
-            self._zoom_proxy_buffer.paste((0, 0, 0, 0))
-            self._zoom_proxy_buffer.alpha_composite(frame)
             self._zoom_proxy_photo.paste(self._zoom_proxy_buffer)
-
-        if self._zoom_proxy_photo is None:
-            self._zoom_proxy_buffer.alpha_composite(frame)
-            self._zoom_proxy_photo = ImageTk.PhotoImage(
-                self._zoom_proxy_buffer, master=self.canvas
-            )
 
         x = float(origin[0]) * scale_ratio
         y = float(origin[1]) * scale_ratio
