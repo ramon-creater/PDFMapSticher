@@ -458,6 +458,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._zoom_proxy_logical_size = None
         self._zoom_proxy_origin = None
         self._zoom_proxy_base_zoom = None
+        self._initial_fit_after_id = None
         self._render_debounce_ms = 40
         self._render_overscan_fraction = 0.20
         self._tile_photo_cache = OrderedDict()
@@ -624,7 +625,7 @@ class LayoutPreviewWindow(tk.Toplevel):
 
         self._update_scrollregion()
         self._render_visible_canvas()
-        self.after(120, self.fit_image)
+        self._initial_fit_after_id = self.after(120, self._run_initial_fit)
         self.bind("<F11>", self._toggle_fullscreen)
         self.bind("<Escape>", self._on_escape)
         self._bind_keyboard_controls(self)
@@ -949,7 +950,21 @@ class LayoutPreviewWindow(tk.Toplevel):
         )
         self.canvas.configure(scrollregion=(min_x, min_y, max_x, max_y))
 
+    def _run_initial_fit(self):
+        self._initial_fit_after_id = None
+        try:
+            if self.winfo_exists():
+                self.fit_image()
+        except tk.TclError:
+            pass
+
     def fit_image(self):
+        if self._initial_fit_after_id is not None:
+            try:
+                self.after_cancel(self._initial_fit_after_id)
+            except tk.TclError:
+                pass
+            self._initial_fit_after_id = None
         # The fit command is an immediate, deliberate view reset; cancel any
         # temporary zoom proxy so it cannot overwrite the fitted view later.
         if self._zoom_animation_after_id is not None:
@@ -1405,6 +1420,12 @@ class LayoutPreviewWindow(tk.Toplevel):
             except tk.TclError:
                 pass
         self._render_after_id = None
+        if self._initial_fit_after_id is not None:
+            try:
+                self.after_cancel(self._initial_fit_after_id)
+            except tk.TclError:
+                pass
+        self._initial_fit_after_id = None
         if self._zoom_animation_after_id is not None:
             try:
                 self.after_cancel(self._zoom_animation_after_id)
