@@ -256,9 +256,35 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         initial_zoom = window.zoom
 
         window._on_mouse_wheel(SimpleNamespace(delta=120))
+        self.root.after(180, self.root.quit)
+        self.root.mainloop()
         self.assertAlmostEqual(window.zoom, initial_zoom * 1.15)
+
         window._on_mouse_wheel_step(None, -1)
+        self.root.after(180, self.root.quit)
+        self.root.mainloop()
         self.assertAlmostEqual(window.zoom, initial_zoom)
+
+    def test_zoom_uses_multiple_intermediate_frames_and_finishes_with_sharp_render(self):
+        from unittest.mock import patch
+
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        frames = []
+        original_render = window._render_visible_canvas
+
+        def record_render():
+            frames.append(window.zoom)
+            original_render()
+
+        with patch.object(window, "_render_visible_canvas", side_effect=record_render):
+            window.change_zoom(1.15)
+            self.root.after(180, self.root.quit)
+            self.root.mainloop()
+
+        self.assertGreaterEqual(len(frames), window._zoom_animation_steps)
+        self.assertAlmostEqual(frames[-1], 1.15)
+        self.assertIsNone(window._zoom_animation_after_id)
 
 
     def test_mouse_wheel_zoom_keeps_the_point_under_the_cursor_fixed(self):
