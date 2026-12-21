@@ -447,6 +447,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._photos = []
         self._panel_photo_refs = {}
         self._render_after_id = None
+        self._zoom_animation_after_id = None
+        self._zoom_animation_generation = 0
+        self._zoom_animation_steps = 5
+        self._zoom_animation_duration_ms = 110
         self._render_debounce_ms = 40
         self._render_overscan_fraction = 0.20
         self._tile_photo_cache = OrderedDict()
@@ -952,18 +956,62 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._schedule_render(0)
 
     def change_zoom(self, factor, anchor=None):
-        old_zoom = self.zoom
-        new_zoom = min(self._max_zoom, max(0.025, old_zoom * factor))
-        if abs(new_zoom - old_zoom) < 1e-9:
+        """Animate zoom through short intermediate frames, then refresh sharp tiles."""
+        start_zoom = self.zoom
+        target_zoom = min(self._max_zoom, max(0.025, start_zoom * factor))
+        if abs(target_zoom - start_zoom) < 1e-9:
             return
+
         anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
-        self.zoom = new_zoom
-        self._update_scrollregion()
-        _restore_canvas_zoom_anchor(
-            self.canvas, anchor_screen, anchor_canvas, self.zoom / old_zoom
-        )
-        self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
-        self._schedule_render()
+        # A new wheel event supersedes the current animation from its current
+        # displayed zoom, avoiding queued animations and sudden reversals.
+        self._zoom_animation_generation += 1
+        generation = self._zoom_animation_generation
+        if self._zoom_animation_after_id is not None:
+            try:
+                self.after_cancel(self._zoom_animation_after_id)
+            except tk.TclError:
+                pass
+            self._zoom_animation_after_id = None
+        if self._render_after_id is not None:
+            try:
+                self.after_cancel(self._render_after_id)
+            except tk.TclError:
+                pass
+            self._render_after_id = None
+
+        steps = max(2, int(self._zoom_animation_steps))
+        interval = max(1, int(self._zoom_animation_duration_ms / steps))
+
+        def animate_step(step):
+            if generation != self._zoom_animation_generation:
+                return
+            previous_zoom = self.zoom
+            progress = min(1.0, step / steps)
+            # Smoothstep eases in/out so the zoom doesn't start or stop abruptly.
+            eased = progress * progress * (3.0 - 2.0 * progress)
+            self.zoom = start_zoom + (target_zoom - start_zoom) * eased
+            self._update_scrollregion()
+            _restore_canvas_zoom_anchor(
+                self.canvas, anchor_screen, anchor_canvas, self.zoom / previous_zoom
+            )
+            self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
+            # Render intermediate scales immediately. PIL resampling provides
+            # temporary interpolation; the final frame is replaced by sharp,
+            # correctly sampled tiles from the source preview arrays.
+            self._render_visible_canvas()
+            if step < steps:
+                try:
+                    self._zoom_animation_after_id = self.after(
+                        interval, lambda: animate_step(step + 1)
+                    )
+                except tk.TclError:
+                    self._zoom_animation_after_id = None
+            else:
+                self._zoom_animation_after_id = None
+                self._schedule_render(0)
+
+        animate_step(1)
 
     def _on_mouse_wheel(self, event):
         """Zoom in/out while keeping the image point below the cursor fixed."""
@@ -1207,6 +1255,13 @@ class LayoutPreviewWindow(tk.Toplevel):
             except tk.TclError:
                 pass
         self._render_after_id = None
+        if self._zoom_animation_after_id is not None:
+            try:
+                self.after_cancel(self._zoom_animation_after_id)
+            except tk.TclError:
+                pass
+        self._zoom_animation_after_id = None
+        self._zoom_animation_generation += 1
         try:
             self.grab_release()
         except tk.TclError:
