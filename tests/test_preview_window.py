@@ -40,9 +40,28 @@ class LayoutPreviewWindowTests(unittest.TestCase):
 
     def wait_for_initial_fit(self):
         # The preview window schedules its first fit after 120 ms. Let that
-        # settle before measuring deliberate zoom interactions.
-        self.root.after(150, self.root.quit)
-        self.root.mainloop()
+        # settle before measuring deliberate zoom interactions without
+        # stopping/restarting Tk's mainloop.
+        done = tk.BooleanVar(master=self.root, value=False)
+        self.root.after(150, lambda: done.set(True))
+        self.root.wait_variable(done)
+
+    def wait_for_zoom_animation(self, window, max_wait_ms=2000):
+        done = tk.BooleanVar(master=self.root, value=False)
+        polls = [0]
+
+        def poll():
+            if not window._zoom_animating and window._zoom_animation_after_id is None:
+                done.set(True)
+            elif polls[0] * 10 >= max_wait_ms:
+                done.set(False)
+            else:
+                polls[0] += 1
+                self.root.after(10, poll)
+
+        self.root.after(10, poll)
+        self.root.wait_variable(done)
+        self.assertTrue(done.get(), "Zoom animation did not finish in time")
 
     def test_window_exposes_standard_minimize_and_maximize_controls(self):
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
@@ -266,13 +285,11 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         initial_zoom = window.zoom
 
         window._on_mouse_wheel(SimpleNamespace(delta=120))
-        self.root.after(180, self.root.quit)
-        self.root.mainloop()
+        self.wait_for_zoom_animation(window)
         self.assertAlmostEqual(window.zoom, initial_zoom * 1.15)
 
         window._on_mouse_wheel_step(None, -1)
-        self.root.after(180, self.root.quit)
-        self.root.mainloop()
+        self.wait_for_zoom_animation(window)
         self.assertAlmostEqual(window.zoom, initial_zoom)
 
     def test_zoom_uses_one_proxy_for_transition_and_one_final_quality_render(self):
@@ -289,8 +306,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             window, "_render_visible_canvas", wraps=window._render_visible_canvas
         ) as final_render:
             window.change_zoom(1.15)
-            self.root.after(180, self.root.quit)
-            self.root.mainloop()
+            self.wait_for_zoom_animation(window)
 
         build_proxy.assert_called_once()
         self.assertEqual(proxy_frames.call_count, window._zoom_animation_steps)
@@ -319,9 +335,8 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             window, "_render_visible_canvas", wraps=window._render_visible_canvas
         ) as final_render:
             window.change_zoom(1.15)
-            self.root.after(1, continue_zoom)
-            self.root.after(180, self.root.quit)
-            self.root.mainloop()
+            window.after(1, continue_zoom)
+            self.wait_for_zoom_animation(window)
 
         build_proxy.assert_called_once()
         final_render.assert_called_once()
