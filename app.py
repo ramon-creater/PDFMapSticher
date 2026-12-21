@@ -7,6 +7,7 @@ import queue
 import subprocess
 import threading
 import sys
+import time
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -39,6 +40,24 @@ def _capture_canvas_zoom_anchor(canvas, anchor=None):
         (screen_x, screen_y),
         (float(canvas.canvasx(screen_x)), float(canvas.canvasy(screen_y))),
     )
+
+
+def _restore_canvas_zoom_anchor_fast(canvas, anchor, base_canvas_point, scale_ratio):
+    """Move the viewport to keep a canvas point under the cursor without idle updates."""
+    screen_x, screen_y = anchor
+    target_x = float(base_canvas_point[0]) * float(scale_ratio) - float(screen_x)
+    target_y = float(base_canvas_point[1]) * float(scale_ratio) - float(screen_y)
+    try:
+        region = tuple(float(value) for value in canvas.cget("scrollregion").split())
+        if len(region) != 4:
+            return
+        left, top, right, bottom = region
+        width = max(1.0, right - left)
+        height = max(1.0, bottom - top)
+        canvas.xview_moveto(min(1.0, max(0.0, (target_x - left) / width)))
+        canvas.yview_moveto(min(1.0, max(0.0, (target_y - top) / height)))
+    except (tk.TclError, ValueError, TypeError):
+        return
 
 
 def _restore_canvas_zoom_anchor(canvas, anchor, canvas_point, scale_ratio):
@@ -450,10 +469,17 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._zoom_animation_after_id = None
         self._zoom_animation_generation = 0
         self._zoom_animating = False
-        self._zoom_animation_steps = 4
-        self._zoom_animation_duration_ms = 90
+        self._zoom_target_zoom = None
+        self._zoom_anchor_screen = None
+        self._zoom_anchor_base_canvas = None
+        self._zoom_last_input_time = 0.0
+        self._zoom_last_tick_time = 0.0
+        self._zoom_frame_interval_ms = 33
+        self._zoom_easing_seconds = 0.055
+        self._zoom_idle_settle_seconds = 0.085
         self._zoom_proxy_item = None
         self._zoom_proxy_photo = None
+        self._zoom_proxy_buffer = None
         self._zoom_proxy_source = None
         self._zoom_proxy_logical_size = None
         self._zoom_proxy_origin = None
@@ -931,24 +957,47 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._sync_visible_photo_refs()
         self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
 
-    def _update_scrollregion(self):
-        # The scrollable extent must include every sheet, including those whose
-        # image is currently not instantiated on the canvas.
-        bounds = [
-            self._panel_canvas_bounds(index)
-            for index in range(len(self._panel_arrays))
-        ]
+    def _scrollregion_for_zoom(self, zoom):
+        # Include every panel, including those not currently rendered.
+        bounds = []
+        for index, (panel_width, panel_height) in enumerate(self._panel_sizes):
+            base_x, base_y = self.display_base_positions[index]
+            dx, dy = self.deltas[index]
+            x = int(round((base_x + dx * self.preview_scale) * zoom))
+            y = int(round((base_y - dy * self.preview_scale) * zoom))
+            width = max(1, int(round(panel_width * zoom)))
+            height = max(1, int(round(panel_height * zoom)))
+            bounds.append((x, y, x + width, y + height))
         min_x = min([0] + [item[0] for item in bounds]) - 24
         min_y = min([0] + [item[1] for item in bounds]) - 24
         max_x = max(
-            [int(self.layout_width * self.zoom + 48)]
-            + [item[2] + 24 for item in bounds]
+            [int(self.layout_width * zoom + 48)] + [item[2] + 24 for item in bounds]
         )
         max_y = max(
-            [int(self.layout_height * self.zoom + 48)]
-            + [item[3] + 24 for item in bounds]
+            [int(self.layout_height * zoom + 48)] + [item[3] + 24 for item in bounds]
         )
-        self.canvas.configure(scrollregion=(min_x, min_y, max_x, max_y))
+        return min_x, min_y, max_x, max_y
+
+    def _update_scrollregion(self):
+        self.canvas.configure(scrollregion=self._scrollregion_for_zoom(self.zoom))
+
+    def _expand_scrollregion_for_zoom(self, zoom):
+        """Grow the scrollable range when the animation target moves outward."""
+        target = self._scrollregion_for_zoom(zoom)
+        try:
+            current = tuple(
+                float(value) for value in self.canvas.cget("scrollregion").split()
+            )
+        except (tk.TclError, ValueError):
+            current = target
+        if len(current) == 4:
+            target = (
+                min(current[0], target[0]),
+                min(current[1], target[1]),
+                max(current[2], target[2]),
+                max(current[3], target[3]),
+            )
+        self.canvas.configure(scrollregion=target)
 
     def _run_initial_fit(self):
         self._initial_fit_after_id = None
@@ -975,13 +1024,7 @@ class LayoutPreviewWindow(tk.Toplevel):
             self._zoom_animation_after_id = None
         self._zoom_animation_generation += 1
         self._zoom_animating = False
-        self.canvas.delete("zoom_proxy")
-        self._zoom_proxy_item = None
-        self._zoom_proxy_photo = None
-        self._zoom_proxy_source = None
-        self._zoom_proxy_logical_size = None
-        self._zoom_proxy_origin = None
-        self._zoom_proxy_base_zoom = None
+        self._clear_zoom_proxy()
         self.update_idletasks()
         available_width = max(350, self.canvas.winfo_width() - 20)
         available_height = max(250, self.canvas.winfo_height() - 20)
@@ -1001,7 +1044,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         left, top, right, bottom = self._current_render_bounds()
         logical_width = max(1, int(math.ceil(right - left)))
         logical_height = max(1, int(math.ceil(bottom - top)))
-        proxy_scale = 0.5
+        proxy_scale = 0.35
         proxy = Image.new(
             "RGBA",
             (
@@ -1076,11 +1119,39 @@ class LayoutPreviewWindow(tk.Toplevel):
         return proxy, (logical_width, logical_height), (left, top)
 
     def _show_zoom_proxy(self, proxy, logical_size, origin, scale_ratio):
-        """Update a single temporary canvas image; no panel/tile redraw occurs."""
+        """Update one persistent proxy PhotoImage instead of replacing it each frame."""
         width = max(1, int(round(logical_size[0] * scale_ratio)))
         height = max(1, int(round(logical_size[1] * scale_ratio)))
         frame = proxy.resize((width, height), Image.Resampling.BILINEAR)
-        self._zoom_proxy_photo = ImageTk.PhotoImage(frame, master=self.canvas)
+
+        if (self._zoom_proxy_buffer is None
+                or width > self._zoom_proxy_buffer.width
+                or height > self._zoom_proxy_buffer.height):
+            old_width = self._zoom_proxy_buffer.width if self._zoom_proxy_buffer else 0
+            old_height = self._zoom_proxy_buffer.height if self._zoom_proxy_buffer else 0
+            buffer_width = max(width, int(old_width * 1.25))
+            buffer_height = max(height, int(old_height * 1.25))
+            self._zoom_proxy_buffer = Image.new(
+                "RGBA", (buffer_width, buffer_height), (0, 0, 0, 0)
+            )
+            self._zoom_proxy_photo = ImageTk.PhotoImage(
+                self._zoom_proxy_buffer, master=self.canvas
+            )
+            if self._zoom_proxy_item is not None:
+                self.canvas.itemconfigure(
+                    self._zoom_proxy_item, image=self._zoom_proxy_photo
+                )
+        else:
+            self._zoom_proxy_buffer.paste((0, 0, 0, 0))
+            self._zoom_proxy_buffer.alpha_composite(frame)
+            self._zoom_proxy_photo.paste(self._zoom_proxy_buffer)
+
+        if self._zoom_proxy_photo is None:
+            self._zoom_proxy_buffer.alpha_composite(frame)
+            self._zoom_proxy_photo = ImageTk.PhotoImage(
+                self._zoom_proxy_buffer, master=self.canvas
+            )
+
         x = float(origin[0]) * scale_ratio
         y = float(origin[1]) * scale_ratio
         if self._zoom_proxy_item is None:
@@ -1090,93 +1161,155 @@ class LayoutPreviewWindow(tk.Toplevel):
             )
         else:
             self.canvas.coords(self._zoom_proxy_item, x, y)
-            self.canvas.itemconfigure(self._zoom_proxy_item, image=self._zoom_proxy_photo)
+            self.canvas.itemconfigure(
+                self._zoom_proxy_item, image=self._zoom_proxy_photo
+            )
         self.canvas.tag_raise("zoom_proxy")
 
-    def change_zoom(self, factor, anchor=None):
-        """Animate one cheap proxy image, then render the final sharp tiles once."""
-        start_zoom = self.zoom
-        target_zoom = min(self._max_zoom, max(0.025, start_zoom * factor))
-        if abs(target_zoom - start_zoom) < 1e-9:
+    def _clear_zoom_proxy(self):
+        self.canvas.delete("zoom_proxy")
+        self._zoom_proxy_item = None
+        self._zoom_proxy_photo = None
+        self._zoom_proxy_buffer = None
+        self._zoom_proxy_source = None
+        self._zoom_proxy_logical_size = None
+        self._zoom_proxy_origin = None
+        self._zoom_proxy_base_zoom = None
+        self._zoom_target_zoom = None
+        self._zoom_anchor_screen = None
+        self._zoom_anchor_base_canvas = None
+
+    def _finish_zoom_animation(self):
+        target = self._zoom_target_zoom
+        if target is not None:
+            self.zoom = target
+        self._zoom_animating = False
+        self._zoom_animation_after_id = None
+        self._update_scrollregion()
+        if self._zoom_anchor_screen is not None and self._zoom_anchor_base_canvas is not None:
+            _restore_canvas_zoom_anchor(
+                self.canvas,
+                self._zoom_anchor_screen,
+                self._zoom_anchor_base_canvas,
+                self.zoom / max(self._zoom_proxy_base_zoom or self.zoom, 1e-9),
+            )
+        self._clear_zoom_proxy()
+        # Full-resolution tiles are rendered once, after the continuous motion.
+        self._render_visible_canvas()
+
+    def _zoom_animation_tick(self, generation):
+        if generation != self._zoom_animation_generation or not self._zoom_animating:
             return
+        self._zoom_animation_after_id = None
+        now = time.monotonic()
+        dt = max(0.001, min(0.060, now - self._zoom_last_tick_time))
+        self._zoom_last_tick_time = now
+        target = self._zoom_target_zoom if self._zoom_target_zoom is not None else self.zoom
+        difference = target - self.zoom
+        alpha = 1.0 - math.exp(-dt / max(0.001, self._zoom_easing_seconds))
+        self.zoom += difference * alpha
 
-        anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
-        self._zoom_animation_generation += 1
-        generation = self._zoom_animation_generation
-        if self._zoom_animation_after_id is not None:
-            try:
-                self.after_cancel(self._zoom_animation_after_id)
-            except tk.TclError:
-                pass
+        anchor = self._zoom_anchor_screen or (
+            max(1, self.canvas.winfo_width()) / 2.0,
+            max(1, self.canvas.winfo_height()) / 2.0,
+        )
+        base_anchor = self._zoom_anchor_base_canvas or (0.0, 0.0)
+        base_zoom = max(self._zoom_proxy_base_zoom or self.zoom, 1e-9)
+        ratio = self.zoom / base_zoom
+        _restore_canvas_zoom_anchor_fast(
+            self.canvas, anchor, base_anchor, ratio
+        )
+        self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
+        self._show_zoom_proxy(
+            self._zoom_proxy_source,
+            self._zoom_proxy_logical_size,
+            self._zoom_proxy_origin,
+            ratio,
+        )
+
+        settled = (
+            now - self._zoom_last_input_time >= self._zoom_idle_settle_seconds
+            and abs(target - self.zoom) <= max(0.0008, target * 0.0005)
+        )
+        if settled:
+            self._finish_zoom_animation()
+            return
+        try:
+            self._zoom_animation_after_id = self.after(
+                self._zoom_frame_interval_ms,
+                lambda: self._zoom_animation_tick(generation),
+            )
+        except tk.TclError:
             self._zoom_animation_after_id = None
-        if self._render_after_id is not None:
-            try:
-                self.after_cancel(self._render_after_id)
-            except tk.TclError:
-                pass
-            self._render_after_id = None
 
-        # Reuse the same base snapshot throughout a rapid wheel-scroll burst.
-        # Its position is transformed by the absolute zoom relative to the
-        # snapshot's base zoom, so no intermediate panel rendering is needed.
-        if self._zoom_proxy_source is None:
+    def change_zoom(self, factor, anchor=None):
+        """Accumulate wheel impulses into one continuous, cursor-anchored animation."""
+        if anchor is None:
+            anchor = (
+                max(1, self.canvas.winfo_width()) / 2.0,
+                max(1, self.canvas.winfo_height()) / 2.0,
+            )
+        anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
+
+        if not self._zoom_animating:
+            base_zoom = self.zoom
+            target_zoom = min(
+                self._max_zoom, max(0.025, base_zoom * float(factor))
+            )
+            if abs(target_zoom - base_zoom) < 1e-9:
+                return
+            if self._render_after_id is not None:
+                try:
+                    self.after_cancel(self._render_after_id)
+                except tk.TclError:
+                    pass
+                self._render_after_id = None
+
             (
                 self._zoom_proxy_source,
                 self._zoom_proxy_logical_size,
                 self._zoom_proxy_origin,
             ) = self._build_zoom_proxy()
-            self._zoom_proxy_base_zoom = start_zoom
-        self.canvas.itemconfigure("rendered", state="hidden")
-        self.canvas.delete("zoom_proxy")
-        self._zoom_proxy_item = None
-        self._zoom_proxy_photo = None
-        self._zoom_animating = True
-
-        steps = max(2, int(self._zoom_animation_steps))
-        interval = max(1, int(self._zoom_animation_duration_ms / steps))
-
-        def animate_step(step):
-            if generation != self._zoom_animation_generation:
-                return
-            previous_zoom = self.zoom
-            progress = min(1.0, step / steps)
-            eased = progress * progress * (3.0 - 2.0 * progress)
-            self.zoom = start_zoom + (target_zoom - start_zoom) * eased
-            ratio = self.zoom / start_zoom
-            proxy_ratio = self.zoom / self._zoom_proxy_base_zoom
-            self._update_scrollregion()
-            _restore_canvas_zoom_anchor(
-                self.canvas, anchor_screen, anchor_canvas, ratio
+            self._zoom_proxy_base_zoom = base_zoom
+            self._zoom_target_zoom = target_zoom
+            self.canvas.itemconfigure("rendered", state="hidden")
+            self._zoom_animating = True
+            self._zoom_animation_generation += 1
+            self._zoom_last_tick_time = time.monotonic()
+            generation = self._zoom_animation_generation
+        else:
+            current_target = (
+                self._zoom_target_zoom
+                if self._zoom_target_zoom is not None else self.zoom
             )
-            self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
-            self._show_zoom_proxy(
-                self._zoom_proxy_source,
-                self._zoom_proxy_logical_size,
-                self._zoom_proxy_origin,
-                proxy_ratio,
+            self._zoom_target_zoom = min(
+                self._max_zoom, max(0.025, current_target * float(factor))
             )
+            generation = self._zoom_animation_generation
 
-            if step < steps:
-                try:
-                    self._zoom_animation_after_id = self.after(
-                        interval, lambda: animate_step(step + 1)
-                    )
-                except tk.TclError:
-                    self._zoom_animation_after_id = None
-            else:
+        base_zoom = max(self._zoom_proxy_base_zoom or self.zoom, 1e-9)
+        # Re-anchor to the latest wheel cursor, expressed in the snapshot's
+        # original coordinate system. The animation itself is not restarted.
+        logical_anchor = (
+            anchor_canvas[0] / max(self.zoom, 1e-9),
+            anchor_canvas[1] / max(self.zoom, 1e-9),
+        )
+        self._zoom_anchor_screen = anchor_screen
+        self._zoom_anchor_base_canvas = (
+            logical_anchor[0] * base_zoom,
+            logical_anchor[1] * base_zoom,
+        )
+        self._zoom_last_input_time = time.monotonic()
+        self._expand_scrollregion_for_zoom(self._zoom_target_zoom)
+
+        if self._zoom_animation_after_id is None:
+            try:
+                self._zoom_animation_after_id = self.after(
+                    self._zoom_frame_interval_ms,
+                    lambda: self._zoom_animation_tick(generation),
+                )
+            except tk.TclError:
                 self._zoom_animation_after_id = None
-                self._zoom_animating = False
-                self.canvas.delete("zoom_proxy")
-                self._zoom_proxy_item = None
-                self._zoom_proxy_photo = None
-                self._zoom_proxy_source = None
-                self._zoom_proxy_logical_size = None
-                self._zoom_proxy_origin = None
-                self._zoom_proxy_base_zoom = None
-                # Final high-quality source tiles are generated exactly once.
-                self._render_visible_canvas()
-
-        animate_step(1)
 
     def _on_mouse_wheel(self, event):
         """Zoom in/out while keeping the image point below the cursor fixed."""
@@ -1434,13 +1567,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._zoom_animation_after_id = None
         self._zoom_animation_generation += 1
         self._zoom_animating = False
-        self.canvas.delete("zoom_proxy")
-        self._zoom_proxy_item = None
-        self._zoom_proxy_photo = None
-        self._zoom_proxy_source = None
-        self._zoom_proxy_logical_size = None
-        self._zoom_proxy_origin = None
-        self._zoom_proxy_base_zoom = None
+        self._clear_zoom_proxy()
         try:
             self.grab_release()
         except tk.TclError:
