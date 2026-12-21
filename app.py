@@ -449,6 +449,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._render_after_id = None
         self._zoom_animation_after_id = None
         self._zoom_animation_generation = 0
+        self._zoom_animating = False
         self._zoom_animation_steps = 5
         self._zoom_animation_duration_ms = 110
         self._render_debounce_ms = 40
@@ -770,7 +771,11 @@ class LayoutPreviewWindow(tk.Toplevel):
         display_width = max(1, int(round(tile.width * self.zoom)))
         display_height = max(1, int(round(tile.height * self.zoom)))
         if tile.size != (display_width, display_height):
-            if self.zoom < 0.35:
+            if self._zoom_animating:
+                # A slightly softened, interpolated image is a temporary
+                # stand-in while the crisp target tiles are prepared.
+                resampling = Image.Resampling.BILINEAR
+            elif self.zoom < 0.35:
                 resampling = Image.Resampling.BOX
             elif self.zoom < 0.85:
                 resampling = Image.Resampling.BILINEAR
@@ -980,6 +985,7 @@ class LayoutPreviewWindow(tk.Toplevel):
                 pass
             self._render_after_id = None
 
+        self._zoom_animating = True
         steps = max(2, int(self._zoom_animation_steps))
         interval = max(1, int(self._zoom_animation_duration_ms / steps))
 
@@ -1009,7 +1015,9 @@ class LayoutPreviewWindow(tk.Toplevel):
                     self._zoom_animation_after_id = None
             else:
                 self._zoom_animation_after_id = None
-                self._schedule_render(0)
+                self._zoom_animating = False
+                # Replace the softened animation frame with sharp final tiles.
+                self._render_visible_canvas()
 
         animate_step(1)
 
