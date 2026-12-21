@@ -271,6 +271,8 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
         with patch.object(
+            window, "_build_zoom_proxy", wraps=window._build_zoom_proxy
+        ) as build_proxy, patch.object(
             window, "_show_zoom_proxy", wraps=window._show_zoom_proxy
         ) as proxy_frames, patch.object(
             window, "_render_visible_canvas", wraps=window._render_visible_canvas
@@ -279,12 +281,40 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             self.root.after(180, self.root.quit)
             self.root.mainloop()
 
+        build_proxy.assert_called_once()
         self.assertEqual(proxy_frames.call_count, window._zoom_animation_steps)
         final_render.assert_called_once()
         self.assertAlmostEqual(window.zoom, 1.15)
         self.assertIsNone(window._zoom_animation_after_id)
         self.assertIsNone(window._zoom_proxy_item)
 
+
+    def test_rapid_wheel_events_reuse_one_proxy_until_final_render(self):
+        from unittest.mock import patch
+
+        window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
+        window.update_idletasks()
+        expected_zoom = []
+
+        def continue_zoom():
+            current = window.zoom
+            window.change_zoom(1.15)
+            expected_zoom.append(current * 1.15)
+
+        with patch.object(
+            window, "_build_zoom_proxy", wraps=window._build_zoom_proxy
+        ) as build_proxy, patch.object(
+            window, "_render_visible_canvas", wraps=window._render_visible_canvas
+        ) as final_render:
+            window.change_zoom(1.15)
+            self.root.after(1, continue_zoom)
+            self.root.after(180, self.root.quit)
+            self.root.mainloop()
+
+        build_proxy.assert_called_once()
+        final_render.assert_called_once()
+        self.assertEqual(len(expected_zoom), 1)
+        self.assertAlmostEqual(window.zoom, expected_zoom[0])
 
     def test_mouse_wheel_zoom_keeps_the_point_under_the_cursor_fixed(self):
         from types import SimpleNamespace
