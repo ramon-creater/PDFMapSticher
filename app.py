@@ -450,8 +450,10 @@ class LayoutPreviewWindow(tk.Toplevel):
         self._zoom_animation_after_id = None
         self._zoom_animation_generation = 0
         self._zoom_animating = False
-        self._zoom_animation_steps = 5
-        self._zoom_animation_duration_ms = 110
+        self._zoom_animation_steps = 4
+        self._zoom_animation_duration_ms = 90
+        self._zoom_proxy_item = None
+        self._zoom_proxy_photo = None
         self._render_debounce_ms = 40
         self._render_overscan_fraction = 0.20
         self._tile_photo_cache = OrderedDict()
@@ -692,6 +694,8 @@ class LayoutPreviewWindow(tk.Toplevel):
 
     def _schedule_render(self, delay_ms=None, throttle=False):
         """Schedule one viewport render; optionally throttle continuous dragging."""
+        if self._zoom_animating:
+            return
         if self._render_after_id is not None:
             if throttle:
                 return
@@ -771,11 +775,7 @@ class LayoutPreviewWindow(tk.Toplevel):
         display_width = max(1, int(round(tile.width * self.zoom)))
         display_height = max(1, int(round(tile.height * self.zoom)))
         if tile.size != (display_width, display_height):
-            if self._zoom_animating:
-                # A slightly softened, interpolated image is a temporary
-                # stand-in while the crisp target tiles are prepared.
-                resampling = Image.Resampling.BILINEAR
-            elif self.zoom < 0.35:
+            if self.zoom < 0.35:
                 resampling = Image.Resampling.BOX
             elif self.zoom < 0.85:
                 resampling = Image.Resampling.BILINEAR
@@ -960,16 +960,72 @@ class LayoutPreviewWindow(tk.Toplevel):
         self.canvas.yview_moveto(0)
         self._schedule_render(0)
 
+    def _build_zoom_proxy(self):
+        """Compose one low-resolution snapshot of the current viewport for animation."""
+        left, top, right, bottom = self._current_render_bounds()
+        logical_width = max(1, int(math.ceil(right - left)))
+        logical_height = max(1, int(math.ceil(bottom - top)))
+        composite = Image.new("RGBA", (logical_width, logical_height), (244, 244, 244, 255))
+
+        for index, panel in enumerate(self._panel_arrays):
+            x, y, panel_right, panel_bottom = self._panel_canvas_bounds(index)
+            if (panel_right <= left or x >= right or panel_bottom <= top or y >= bottom):
+                continue
+            panel_width, panel_height = self._panel_sizes[index]
+            crop_left = max(0, int(math.floor((left - x) / self.zoom)))
+            crop_top = max(0, int(math.floor((top - y) / self.zoom)))
+            crop_right = min(panel_width, int(math.ceil((right - x) / self.zoom)))
+            crop_bottom = min(panel_height, int(math.ceil((bottom - y) / self.zoom)))
+            if crop_right <= crop_left or crop_bottom <= crop_top:
+                continue
+            tile = self._prepare_visible_crop(
+                panel, (crop_left, crop_top, crop_right, crop_bottom)
+            )
+            target_size = (
+                max(1, int(round(tile.width * self.zoom))),
+                max(1, int(round(tile.height * self.zoom))),
+            )
+            if tile.size != target_size:
+                tile = tile.resize(target_size, Image.Resampling.BILINEAR)
+            paste_x = int(round(x + crop_left * self.zoom - left))
+            paste_y = int(round(y + crop_top * self.zoom - top))
+            composite.alpha_composite(tile, (paste_x, paste_y))
+
+        # Animation deliberately uses a half-resolution proxy. It is not a
+        # deliverable image; full-resolution tiles are rendered once at the end.
+        proxy_size = (
+            max(1, logical_width // 2),
+            max(1, logical_height // 2),
+        )
+        proxy = composite.resize(proxy_size, Image.Resampling.BILINEAR)
+        return proxy, (logical_width, logical_height), (left, top)
+
+    def _show_zoom_proxy(self, proxy, logical_size, origin, scale_ratio):
+        """Update a single temporary canvas image; no panel/tile redraw occurs."""
+        width = max(1, int(round(logical_size[0] * scale_ratio)))
+        height = max(1, int(round(logical_size[1] * scale_ratio)))
+        frame = proxy.resize((width, height), Image.Resampling.BILINEAR)
+        self._zoom_proxy_photo = ImageTk.PhotoImage(frame, master=self.canvas)
+        x = float(origin[0]) * scale_ratio
+        y = float(origin[1]) * scale_ratio
+        if self._zoom_proxy_item is None:
+            self._zoom_proxy_item = self.canvas.create_image(
+                x, y, anchor="nw", image=self._zoom_proxy_photo,
+                tags=("zoom_proxy",),
+            )
+        else:
+            self.canvas.coords(self._zoom_proxy_item, x, y)
+            self.canvas.itemconfigure(self._zoom_proxy_item, image=self._zoom_proxy_photo)
+        self.canvas.tag_raise("zoom_proxy")
+
     def change_zoom(self, factor, anchor=None):
-        """Animate zoom through short intermediate frames, then refresh sharp tiles."""
+        """Animate one cheap proxy image, then render the final sharp tiles once."""
         start_zoom = self.zoom
         target_zoom = min(self._max_zoom, max(0.025, start_zoom * factor))
         if abs(target_zoom - start_zoom) < 1e-9:
             return
 
         anchor_screen, anchor_canvas = _capture_canvas_zoom_anchor(self.canvas, anchor)
-        # A new wheel event supersedes the current animation from its current
-        # displayed zoom, avoiding queued animations and sudden reversals.
         self._zoom_animation_generation += 1
         generation = self._zoom_animation_generation
         if self._zoom_animation_after_id is not None:
@@ -985,7 +1041,15 @@ class LayoutPreviewWindow(tk.Toplevel):
                 pass
             self._render_after_id = None
 
+        # Create a single half-resolution proxy once. Hide the expensive tile
+        # canvas items while it is animated; do not rebuild them per frame.
+        proxy, logical_size, origin = self._build_zoom_proxy()
+        self.canvas.itemconfigure("rendered", state="hidden")
+        self.canvas.delete("zoom_proxy")
+        self._zoom_proxy_item = None
+        self._zoom_proxy_photo = None
         self._zoom_animating = True
+
         steps = max(2, int(self._zoom_animation_steps))
         interval = max(1, int(self._zoom_animation_duration_ms / steps))
 
@@ -994,18 +1058,16 @@ class LayoutPreviewWindow(tk.Toplevel):
                 return
             previous_zoom = self.zoom
             progress = min(1.0, step / steps)
-            # Smoothstep eases in/out so the zoom doesn't start or stop abruptly.
             eased = progress * progress * (3.0 - 2.0 * progress)
             self.zoom = start_zoom + (target_zoom - start_zoom) * eased
+            ratio = self.zoom / start_zoom
             self._update_scrollregion()
             _restore_canvas_zoom_anchor(
-                self.canvas, anchor_screen, anchor_canvas, self.zoom / previous_zoom
+                self.canvas, anchor_screen, anchor_canvas, ratio
             )
             self.zoom_label.configure(text=f"Масштаб: {self.zoom:.2f}×")
-            # Render intermediate scales immediately. PIL resampling provides
-            # temporary interpolation; the final frame is replaced by sharp,
-            # correctly sampled tiles from the source preview arrays.
-            self._render_visible_canvas()
+            self._show_zoom_proxy(proxy, logical_size, origin, ratio)
+
             if step < steps:
                 try:
                     self._zoom_animation_after_id = self.after(
@@ -1016,7 +1078,10 @@ class LayoutPreviewWindow(tk.Toplevel):
             else:
                 self._zoom_animation_after_id = None
                 self._zoom_animating = False
-                # Replace the softened animation frame with sharp final tiles.
+                self.canvas.delete("zoom_proxy")
+                self._zoom_proxy_item = None
+                self._zoom_proxy_photo = None
+                # Final high-quality source tiles are generated exactly once.
                 self._render_visible_canvas()
 
         animate_step(1)
@@ -1270,6 +1335,10 @@ class LayoutPreviewWindow(tk.Toplevel):
                 pass
         self._zoom_animation_after_id = None
         self._zoom_animation_generation += 1
+        self._zoom_animating = False
+        self.canvas.delete("zoom_proxy")
+        self._zoom_proxy_item = None
+        self._zoom_proxy_photo = None
         try:
             self.grab_release()
         except tk.TclError:
