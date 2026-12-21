@@ -38,6 +38,12 @@ class LayoutPreviewWindowTests(unittest.TestCase):
             components=[[0, 1]],
         )
 
+    def wait_for_initial_fit(self):
+        # The preview window schedules its first fit after 120 ms. Let that
+        # settle before measuring deliberate zoom interactions.
+        self.root.after(150, self.root.quit)
+        self.root.mainloop()
+
     def test_window_exposes_standard_minimize_and_maximize_controls(self):
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
@@ -253,6 +259,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
         from types import SimpleNamespace
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
+        self.wait_for_initial_fit()
         initial_zoom = window.zoom
 
         window._on_mouse_wheel(SimpleNamespace(delta=120))
@@ -270,6 +277,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
 
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
+        self.wait_for_initial_fit()
         with patch.object(
             window, "_build_zoom_proxy", wraps=window._build_zoom_proxy
         ) as build_proxy, patch.object(
@@ -294,6 +302,7 @@ class LayoutPreviewWindowTests(unittest.TestCase):
 
         window = LayoutPreviewWindow(self.root, self.make_preview(), lambda _positions: None)
         window.update_idletasks()
+        self.wait_for_initial_fit()
         expected_zoom = []
 
         def continue_zoom():
