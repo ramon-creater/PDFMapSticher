@@ -34,6 +34,10 @@ jobs:
           python -m pip install -r requirements.txt
       - name: Compile application and stitching core
         run: python -m py_compile app.py stitcher_core.py
+      - name: Test mini-map scale and regular-grid alignment
+        run: |
+          python -m unittest discover -s tests -p "test_minimap_scale.py" -v
+          python -m unittest discover -s tests -p "test_regular_grid_alignment.py" -v
       - name: Test user-approved preview positions
         run: python -m unittest discover -s tests -p "test_preview_positions.py" -v
       - name: Test low-memory preview rendering
