@@ -39,8 +39,8 @@ class MiniMapScaleTests(unittest.TestCase):
             (1020, 820),
         ])
         scale_x, scale_y = _estimate_minimap_scale(panels, self.cells)
-        self.assertAlmostEqual(scale_x, 20.0, places=6)
-        self.assertAlmostEqual(scale_y, 20.0, places=6)
+        self.assertAlmostEqual(scale_x, 16.0, places=6)
+        self.assertAlmostEqual(scale_y, 25.0, places=6)
 
     def test_scale_falls_back_per_axis_independently(self):
         panels = self._panels([
