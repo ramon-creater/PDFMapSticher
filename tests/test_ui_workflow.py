@@ -55,7 +55,12 @@ class UIWorkflowTest(unittest.TestCase):
             time.sleep(0.02)
         self.app.update()
         self.assertFalse(self.app.auto_running)
-        self.assertEqual(len(self.app.manual_cells), 26)
+        self.assertEqual(
+            len(self.app.manual_cells or []), 26,
+            msg=f"status={self.app.auto_status_label.cget('text')}; "
+                f"manual_cells={self.app.manual_cells}; "
+                f"log={self.app.log.get('1.0', 'end')}",
+        )
         self.assertEqual(str(self.app.build_button["state"]), "normal")
         self.assertIn("26 ячеек", self.app.auto_status_label.cget("text"))
 
@@ -71,7 +76,21 @@ class UIWorkflowTest(unittest.TestCase):
         self.assertEqual(str(self.app.auto_button["state"]), "normal")
 
 
-    def test_recognition_runs_only_after_button_and_shows_manual_fallback_on_failure(self):
+    def test_minimap_assistance_button_has_a_dedicated_full_width_row(self):
+        self.assertEqual(self.app.assist_button.cget("text"), "Выделить мини-схему")
+        self.assertIs(self.app.assist_button.master, self.app.auto_actions_row)
+        self.assertIs(self.app.auto_main_row.master, self.app.auto_frame)
+        self.assertIs(self.app.auto_actions_row.master, self.app.auto_frame)
+        self.app.geometry("720x900")
+        self.app.update_idletasks()
+        self.app.assist_button.pack(side="left")
+        self.app.update_idletasks()
+        self.assertGreaterEqual(
+            self.app.auto_actions_row.winfo_width(),
+            self.app.assist_button.winfo_reqwidth(),
+        )
+
+    def test_recognition_failure_offers_roi_assistance_before_full_manual_fallback(self):
         pdf = ROOT / "examples" / "1767-ПП-19-22.pdf"
         with patch("app.filedialog.askopenfilename", return_value=str(pdf)):
             self.app.choose_pdf()
@@ -84,9 +103,31 @@ class UIWorkflowTest(unittest.TestCase):
                 time.sleep(0.02)
             self.app.update()
         self.assertFalse(self.app.auto_running)
-        self.assertTrue(self.app.manual_section_visible)
+        self.assertFalse(self.app.manual_section_visible)
+        self.assertTrue(self.app.assist_button.winfo_ismapped())
+        self.assertEqual(str(self.app.assist_button["state"]), "normal")
         self.assertEqual(str(self.app.build_button["state"]), "disabled")
         self.assertEqual(str(self.app.auto_button["state"]), "normal")
+
+    def test_assisted_recognition_failure_keeps_roi_and_shows_full_manual_fallback(self):
+        pdf = ROOT / "examples" / "1767-ПП-19-22.pdf"
+        with patch("app.filedialog.askopenfilename", return_value=str(pdf)):
+            self.app.choose_pdf()
+        roi = (120, 140, 420, 260)
+        with patch("app.auto_detect_minimap_mapping", side_effect=RuntimeError("controlled assisted failure")):
+            self.app._start_auto_detection(manual_minimap_rect=roi)
+            deadline = time.time() + 5.0
+            while self.app.auto_running and time.time() < deadline:
+                self.app.update()
+                time.sleep(0.02)
+            self.app.update()
+        self.assertFalse(self.app.auto_running)
+        self.assertTrue(self.app.manual_section_visible)
+        self.assertEqual(self.app.calibration_rect, roi)
+        self.assertEqual(self.app.calibration_start, 1)
+        self.assertFalse(self.app.assist_button.winfo_ismapped())
+        self.assertEqual(str(self.app.build_button["state"]), "disabled")
+        self.assertEqual(self.app.manual_toggle_button.cget("text"), "Отменить")
 
     def test_seam_removal_option_is_available_and_off_by_default(self):
         self.assertFalse(bool(self.app.remove_seam_lines.get()))
