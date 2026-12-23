@@ -5094,6 +5094,51 @@ def _should_apply_regular_grid_alignment(
     return bool(calibrate_scale_from_seams and not seam_first_mode)
 
 
+def _is_reliable_visual_axis_match(
+    detail: dict,
+    axis: int,
+    panel_extent_px: Optional[Tuple[float, float]],
+) -> bool:
+    """Check that SIFT evidence is both accurate and spatially distributed on one axis.
+
+    A high inlier count alone can come from a small repeated symbol.  A visual
+    registration protects a row/column coordinate only when it has enough
+    inliers, low residual error, broad support along that axis, and meaningful
+    overlap there.
+    """
+    if axis not in (0, 1) or panel_extent_px is None:
+        return False
+    visual = detail.get("visual_page_b_minus_page_a")
+    spans = detail.get("inlier_span_px")
+    overlap = detail.get("overlap_estimate_px")
+    if not isinstance(visual, (list, tuple)) or len(visual) != 2:
+        return False
+    if not isinstance(spans, (list, tuple)) or len(spans) != 2:
+        return False
+    if not isinstance(overlap, (list, tuple)) or len(overlap) != 2:
+        return False
+
+    try:
+        inliers = int(detail.get("inliers", 0))
+        rms = float(detail.get("rms_residual_px", float("inf")))
+        confidence = float(detail.get("confidence", 0.0))
+        axis_span = float(spans[axis])
+        axis_overlap = float(overlap[axis])
+        axis_extent = float(panel_extent_px[axis])
+        axis_delta = float(visual[axis])
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    if not all(math.isfinite(value) for value in (
+        rms, confidence, axis_span, axis_overlap, axis_extent, axis_delta
+    )):
+        return False
+    if inliers < 25 or rms > 2.5 or confidence < 0.15 or axis_extent <= 0:
+        return False
+    minimum_support = max(40.0, 0.20 * axis_extent)
+    return axis_span >= minimum_support and axis_overlap >= minimum_support
+
+
 def _regular_grid_alignment_constraints(
     edges: List[dict],
     chosen_cells: Sequence[SheetBox],
@@ -5216,11 +5261,16 @@ def _regular_grid_alignment_constraints(
                 float(visual_axis_weights[axis])
                 if visual is not None and len(visual_axis_weights) > axis else 0.0
             )
-            if visual is not None and visual_axis_weight >= weight:
+            reliable_visual_axis = (
+                visual is not None and _is_reliable_visual_axis_match(detail, axis, panel_extent_px)
+            )
+            if visual is not None and (visual_axis_weight >= weight or reliable_visual_axis):
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "row", "axis": "y", "expected_delta_px": desired,
                     "visual_delta_px": float(visual[axis]),
-                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "visual_axis_weight": visual_axis_weight,
+                    "visual_axis_quality_confirmed": bool(reliable_visual_axis),
+                    "applied": False,
                     "reason": "visual registration has stronger evidence on the row-alignment axis",
                     "members": members,
                 }
@@ -5295,11 +5345,16 @@ def _regular_grid_alignment_constraints(
                 float(visual_axis_weights[axis])
                 if visual is not None and len(visual_axis_weights) > axis else 0.0
             )
-            if visual is not None and visual_axis_weight >= weight:
+            reliable_visual_axis = (
+                visual is not None and _is_reliable_visual_axis_match(detail, axis, panel_extent_px)
+            )
+            if visual is not None and (visual_axis_weight >= weight or reliable_visual_axis):
                 detail["regular_grid_alignment_check"] = {
                     "grid_kind": "column", "axis": "x", "expected_delta_px": desired,
                     "visual_delta_px": float(visual[axis]),
-                    "visual_axis_weight": visual_axis_weight, "applied": False,
+                    "visual_axis_weight": visual_axis_weight,
+                    "visual_axis_quality_confirmed": bool(reliable_visual_axis),
+                    "applied": False,
                     "reason": "visual registration has stronger evidence on the column-alignment axis",
                     "members": members,
                 }
@@ -8374,6 +8429,47 @@ def _enforce_regular_grid_alignment(
     return [tuple(point) for point in result], diagnostics
 
 
+def _estimate_minimap_scale(
+    panels: Sequence[np.ndarray],
+    chosen_cells: Sequence[SheetBox],
+    reference_index: int = 0,
+    max_reference_deviation: float = 0.08,
+) -> Tuple[float, float]:
+    """Estimate mini-map scale from the reference page unless its crop is an outlier.
+
+    The mini-map is calibrated on the first selected page, so its panel is the
+    natural scale reference.  A robust cross-page check prevents a genuinely
+    narrow or incomplete reference crop from scaling the whole layout.  The
+    X and Y decisions are independent because a crop can be atypical on only
+    one axis.  With fewer than three pages there is not enough support to
+    classify one page as an outlier, so the explicit reference is retained.
+    """
+    if not panels or len(panels) != len(chosen_cells):
+        raise ValueError("Количество фрагментов и прямоугольников мини-схемы не совпадает.")
+    if not 0 <= int(reference_index) < len(panels):
+        raise ValueError("Индекс опорного фрагмента выходит за границы набора страниц.")
+    if not 0.0 <= float(max_reference_deviation) < 1.0:
+        raise ValueError("Допустимое отклонение опорного фрагмента должно быть в диапазоне [0, 1).")
+
+    median_cell_width = max(1.0, float(median([cell.w for cell in chosen_cells])))
+    median_cell_height = max(1.0, float(median([cell.h for cell in chosen_cells])))
+
+    widths = [float(panel.shape[1]) for panel in panels]
+    heights = [float(panel.shape[0]) for panel in panels]
+
+    def calibrated_dimension(values: Sequence[float]) -> float:
+        cross_page_median = float(median(values))
+        reference_value = float(values[reference_index])
+        relative_deviation = abs(reference_value - cross_page_median) / max(cross_page_median, 1.0)
+        if len(values) >= 3 and relative_deviation > float(max_reference_deviation):
+            return cross_page_median
+        return reference_value
+
+    scale_x = calibrated_dimension(widths) / median_cell_width
+    scale_y = calibrated_dimension(heights) / median_cell_height
+    return float(scale_x), float(scale_y)
+
+
 def _estimate_layout(
     panels: Sequence[np.ndarray],
     chosen_cells: Sequence[SheetBox],
@@ -8404,14 +8500,12 @@ def _estimate_layout(
     if len(panels) != len(chosen_cells):
         raise ValueError("Количество фрагментов и прямоугольников мини-схемы не совпадает.")
     h, w = panels[0].shape[:2]
-    med_cell_w = max(1.0, float(median([c.w for c in chosen_cells])))
-    med_cell_h = max(1.0, float(median([c.h for c in chosen_cells])))
-    # Panel crops can differ across pages. A single narrow/false first-page
-    # crop must not define the scale for the entire sheet grid.
-    median_panel_width = float(median([panel.shape[1] for panel in panels]))
-    median_panel_height = float(median([panel.shape[0] for panel in panels]))
-    scale_x = median_panel_width / med_cell_w
-    scale_y = median_panel_height / med_cell_h
+    # The mini-map is marked on the first selected page. Use that page as the
+    # initial scale reference unless its panel dimensions are a clear outlier
+    # relative to the cross-page consensus.
+    scale_x, scale_y = _estimate_minimap_scale(
+        panels, chosen_cells, reference_index=0, max_reference_deviation=0.08
+    )
 
     feature_panels = list(registration_panels) if registration_panels is not None else list(panels)
     if len(feature_panels) != len(panels):
