@@ -10,6 +10,7 @@ on:
       - "tests/**"
       - "examples/run_sample_46a60760.py"
       - "examples/diagnose_1482_minimap.py"
+      - "examples/run_sample_1767_hybrid.py"
       - ".github/workflows/minimap-regression.yml"
       - "requirements.txt"
 
@@ -67,4 +68,14 @@ jobs:
           name: minimap-regression-46a60760
           path: test-output/
           if-no-files-found: warn
+          retention-days: 14
+      - name: Run 1767 four-sheet regression on current code
+        run: python examples/run_sample_1767_hybrid.py
+      - name: Upload 1767 current-code output and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-1767-current
+          path: examples/preview/1767_hybrid/
+          if-no-files-found: error
           retention-days: 14
