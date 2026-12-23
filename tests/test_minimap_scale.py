@@ -49,8 +49,9 @@ class MiniMapScaleTests(unittest.TestCase):
             (1020, 840),
         ])
         scale_x, scale_y = _estimate_minimap_scale(panels, self.cells)
-        self.assertAlmostEqual(scale_x, 20.0, places=6)
-        self.assertAlmostEqual(scale_y, 20.0, places=6)
+        # X uses the valid reference-page width; Y falls back to the median.
+        self.assertAlmostEqual(scale_x, 16.0, places=6)
+        self.assertAlmostEqual(scale_y, 25.0, places=6)
 
 
 if __name__ == "__main__":
