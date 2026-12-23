@@ -212,5 +212,28 @@ class RegularGridAlignmentTests(unittest.TestCase):
         self.assertEqual(check["reason"], "visual registration has stronger evidence on the row-alignment axis")
 
 
+    def test_reliable_visual_match_is_preserved_even_when_axis_weight_is_below_grid_weight(self):
+        edge = self._edge(2, 3, [818.0, 18.3], [15.0, 5.4], corner_axis=1)
+        edge["detail"].update({
+            "visual_page_b_minus_page_a": [818.0, 18.0],
+            "inliers": 54,
+            "rms_residual_px": 0.72,
+            "confidence": 0.54,
+            "inlier_span_px": [51.9, 1210.4],
+            "overlap_estimate_px": [73.0, 1482.4],
+        })
+        original = list(edge["delta"])
+        constraints = _regular_grid_alignment_constraints(
+            [edge], self.cells, self.origins, panel_extent_px=(1400.0, 1483.0)
+        )
+        self.assertEqual(edge["delta"], original)
+        self.assertEqual(constraints, [])
+        check = edge["detail"]["regular_grid_alignment_check"]
+        self.assertFalse(check["applied"])
+        self.assertTrue(check["visual_axis_quality_confirmed"])
+        self.assertAlmostEqual(check["visual_delta_px"], 18.0, places=6)
+
+
+
 if __name__ == "__main__":
     unittest.main()
